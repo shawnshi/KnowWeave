@@ -6,6 +6,8 @@ mod graph_fusion;
 mod graph_topology;
 mod local_bm25;
 mod markdown;
+mod memory_engine;
+mod name_matcher;
 mod name_pairs;
 mod text_similarity;
 mod tokenizer;
@@ -79,6 +81,11 @@ fn vector_lake_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tokenizer::cut, m)?)?;
     m.add_function(wrap_pyfunction!(tokenizer::cut_joined, m)?)?;
     m.add_class::<tokenizer::ProfileTokenizer>()?;
+
+    // 模块 8: 极速 Aho-Corasick 实体名匹配与内存驻留检索引擎
+    m.add_class::<name_matcher::NameMatcherIndex>()?;
+    m.add_class::<memory_engine::MemoryRamIndexBuilder>()?;
+    m.add_class::<memory_engine::MemoryRamIndex>()?;
 
     Ok(())
 }

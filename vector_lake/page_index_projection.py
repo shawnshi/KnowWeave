@@ -506,24 +506,120 @@ def _load_index_json() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+_NAME_INDEX_CACHE: OrderedDict[tuple, tuple[list[tuple[str, dict]], object | None, dict[tuple[str, str], list[int]]]] = OrderedDict()
+_NAME_INDEX_LOCK = threading.RLock()
+_NAME_INDEX_CACHE_LIMIT = 2
+_EDITION_DECLARED_RE = re.compile(r'(.+?)[\s_-]+([1-9][0-9]*)')
+
+
+def _word_char(char: str) -> bool:
+    return (char.isalnum() or char == '_') and not ('\u4e00' <= char <= '\u9fff')
+
+
+def _build_name_index_snapshot(entries: list[tuple[str, dict]]):
+    from vector_lake.native_core import load_native_core
+
+    core, _ = load_native_core()
+    matcher = None
+    edition_map: dict[tuple[str, str], list[int]] = {}
+    native_entries: list[tuple[int, list[str]]] = []
+
+    for ordinal, (key, node) in enumerate(entries):
+        aliases = node.get('aliases') or []
+        if isinstance(aliases, str):
+            aliases = [aliases]
+        names_for_matcher: list[str] = []
+        is_edition_type = str(node.get('type') or '').lower() in ('concept', 'product', 'standard')
+        for raw_name in (node.get('title'), strip_prefix(key), *aliases):
+            lowered = str(raw_name or '').lower()
+            if len(lowered) >= 2:
+                names_for_matcher.append(lowered)
+            if is_edition_type and lowered:
+                declared = _EDITION_DECLARED_RE.fullmatch(lowered)
+                if declared is not None:
+                    ek = (declared[1], declared[2])
+                    edition_map.setdefault(ek, []).append(ordinal)
+        if names_for_matcher:
+            native_entries.append((ordinal, names_for_matcher))
+
+    if core is not None and hasattr(core, "NameMatcherIndex"):
+        try:
+            matcher = core.NameMatcherIndex(native_entries)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            log.debug("NameMatcherIndex build failed (%s); using Python literal scan", exc)
+            matcher = None
+    return entries, matcher, edition_map
+
+
+def _sqlite_name_index_snapshot():
+    conn = get_connection()
+    with read_snapshot():
+        state = conn.execute("SELECT * FROM page_index_state WHERE singleton=1").fetchone()
+        if state is None:
+            return None
+        key = (
+            "projection",
+            _scope_source_identity(),
+            tuple(state),
+            int(conn.execute("PRAGMA data_version").fetchone()[0]),
+            int(conn.total_changes),
+            int(conn.execute("PRAGMA schema_version").fetchone()[0]),
+        )
+        with _NAME_INDEX_LOCK:
+            cached = _NAME_INDEX_CACHE.get(key)
+            if cached is not None:
+                _NAME_INDEX_CACHE.move_to_end(key)
+                return cached
+        entries: list[tuple[str, dict]] = []
+        for row in conn.execute(
+            "SELECT node_key, node_id, title, type, status, domain, topic_cluster, "
+            "json_quote(json_extract(node_json, '$.aliases')) FROM page_index_nodes ORDER BY node_key"
+        ):
+            aliases = row[7]
+            entries.append((
+                str(row[0]),
+                dict(
+                    id=row[1],
+                    title=row[2],
+                    type=row[3],
+                    status=row[4],
+                    domain=row[5],
+                    topic_cluster=row[6],
+                    aliases=json.loads(aliases) if aliases else [],
+                ),
+            ))
+    snapshot = _build_name_index_snapshot(entries)
+    with _NAME_INDEX_LOCK:
+        _NAME_INDEX_CACHE[key] = snapshot
+        _NAME_INDEX_CACHE.move_to_end(key)
+        while len(_NAME_INDEX_CACHE) > _NAME_INDEX_CACHE_LIMIT:
+            _NAME_INDEX_CACHE.popitem(last=False)
+    return snapshot
+
+
 def _complete_name_mentions(query: str, key: str, node: dict) -> list[tuple[int, int]]:
     """Full declared names only; punctuation deletion must not turn fragments into identities."""
     aliases = node.get('aliases') or []
     if isinstance(aliases, str):
         aliases = [aliases]
     text = query.lower()
+    text_len = len(text)
     spans = []
     for name in [node.get('title'), strip_prefix(key), *aliases]:
         name = str(name or '').lower()
-        if len(name) < 2:
+        name_len = len(name)
+        if name_len < 2:
             continue
-        def word_char(char):
-            return (char.isalnum() or char == '_') and not ('\u4e00' <= char <= '\u9fff')
-        for match in re.finditer(re.escape(name), text):
-            start, end = match.span()
-            if word_char(name[0]) and start and word_char(text[start - 1]):
+        pos = 0
+        while True:
+            start = text.find(name, pos)
+            if start == -1:
+                break
+            end = start + name_len
+            pos = end
+            if _word_char(name[0]) and start and _word_char(text[start - 1]):
                 continue
-            if word_char(name[-1]) and end < len(text) and word_char(text[end]):
+            if _word_char(name[-1]) and end < text_len and _word_char(text[end]):
                 continue
             spans.append((start, end))
     return spans
@@ -615,12 +711,18 @@ def _fact_entity_context(query, domain=None, cluster=None):
     catalog, _ = read_catalog()
     if catalog is None:
         return None
-    reader = getattr(catalog, 'iter_name_fields', None)
-    if reader is None:
-        return None
+    matcher_fn = getattr(catalog, 'match_name_entries', None)
+    if callable(matcher_fn):
+        rows = matcher_fn(query, edition=edition)
+        close_rows = lambda: None
+    else:
+        reader = getattr(catalog, 'iter_name_fields', None)
+        if reader is None:
+            return None
+        rows = reader()
+        close_rows = rows.close
     matches = {}
     limit = _env_positive_int('VECTOR_LAKE_CANDIDATE_DEPTH', CANDIDATE_DEPTH)
-    rows = reader()
     count = 0
     try:
         for key, node in rows:
@@ -646,7 +748,7 @@ def _fact_entity_context(query, domain=None, cluster=None):
                 matches[identity] = ((key, full), set())
             matches[identity][1].update(spans)
     finally:
-        rows.close()
+        close_rows()
     # Only fully embedded mentions can be shadowed. Equal spans, partial overlap,
     # or a second independent occurrence must retain ambiguity (RQ05/RQ07/RQ08/RQ09).
     survivors = []
@@ -697,6 +799,32 @@ class _SqliteCatalog:
                                 topic_cluster=cluster, aliases=json.loads(aliases) if aliases else [])
         finally:
             cursor.close()
+
+    def match_name_entries(self, query: str, edition=None):
+        """Return candidate ``(key, node)`` entries in ``node_key`` order without scanning regexes."""
+        conn = get_connection()
+        if conn.in_transaction:
+            rows = self.iter_name_fields()
+            try:
+                return list(rows)
+            finally:
+                rows.close()
+        snapshot = _sqlite_name_index_snapshot()
+        if snapshot is None:
+            rows = self.iter_name_fields()
+            try:
+                return list(rows)
+            finally:
+                rows.close()
+        entries, matcher, edition_map = snapshot
+        if matcher is None:
+            return entries
+        ordinals = set(matcher.match_ordinals(query.lower()))
+        if edition is not None:
+            ordinals.update(edition_map.get((edition[0], edition[1]), ()))
+        if not ordinals:
+            return []
+        return [entries[idx] for idx in sorted(ordinals)]
 
     def filter_fields(self, keys) -> dict[str, dict]:
         return filter_fields(keys)
@@ -762,6 +890,7 @@ class _FileCatalog:
         self._nodes = {str(key): node for key, node in nodes.items()}
         self._weighted_edges = index_data.get("weighted_edges")
         self._adjacency: dict[str, list[tuple[str, float]]] | None = None
+        self._name_snapshot = None
         # The parsed catalog owns one file generation. A token (not id(self))
         # avoids recycled identities without retaining the whole catalog in the LRU.
         self._scope_identity = (_scope_source_identity(), object())
@@ -778,6 +907,19 @@ class _FileCatalog:
             node = self._nodes[key]
             yield key, {field: node.get(field) for field in
                         ('id', 'title', 'type', 'status', 'domain', 'topic_cluster', 'aliases')}
+
+    def match_name_entries(self, query: str, edition=None):
+        if self._name_snapshot is None:
+            self._name_snapshot = _build_name_index_snapshot(list(self.iter_name_fields()))
+        entries, matcher, edition_map = self._name_snapshot
+        if matcher is None:
+            return entries
+        ordinals = set(matcher.match_ordinals(query.lower()))
+        if edition is not None:
+            ordinals.update(edition_map.get((edition[0], edition[1]), ()))
+        if not ordinals:
+            return []
+        return [entries[idx] for idx in sorted(ordinals)]
 
     def filter_fields(self, keys) -> dict[str, dict]:
         ordered = [str(key) for key in keys]
@@ -910,6 +1052,8 @@ def reset_catalog_cache() -> None:
         _CATALOG_CACHE["at"] = 0.0
     with _adjacency_lock:
         _scoped_adjacencies.clear()
+    with _NAME_INDEX_LOCK:
+        _NAME_INDEX_CACHE.clear()
 
 
 def read_catalog():
@@ -1074,6 +1218,8 @@ def _invalidate_adjacency() -> None:
         _adjacency["data"] = None
         _adjacency["generation"] += 1
         _scoped_adjacencies.clear()
+    with _NAME_INDEX_LOCK:
+        _NAME_INDEX_CACHE.clear()
 
 
 def adjacency_generation() -> int:

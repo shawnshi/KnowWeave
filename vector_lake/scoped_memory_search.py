@@ -336,7 +336,8 @@ def _cluster_only_scope_is_small(conn, cluster) -> bool:
     return int(row[0] or 0) < SCAN_CHEAPER_PAGE_LIMIT
 
 
-def _index_views(terms, windows, domain, cluster, budget):
+def _index_views(terms, windows, domain, cluster, budget, *,
+                 fact_entity=None, display_groups=False, result_limits=None):
     """Scoped ranking from the n-gram postings, or ``None`` when the payload scan must answer.
 
     The scope is enumerated from index columns, document frequency and relevance come from the
@@ -346,9 +347,32 @@ def _index_views(terms, windows, domain, cluster, budget):
     decides the order of.
     """
     from vector_lake import memory_gram_index as gram
+    from vector_lake import memory_ram_engine
     from vector_lake import scoped_retrieval_index as indexes
 
     conn = store.get_connection()
+    if store._memory_search_backend() == 'gram':
+        eff_windows = [
+            (limit, history, types)
+            for limit, (_, history, types) in zip(
+                result_limits or [w[0] for w in windows], windows
+            )
+        ] if display_groups else windows
+        ram_views = memory_ram_engine.search_memory_ram(
+            conn,
+            terms,
+            eff_windows,
+            domain=domain,
+            cluster=cluster,
+            now=budget.now,
+            fact_entity=fact_entity,
+            display_groups=display_groups,
+            allow_read_tx=bool(conn.execute("PRAGMA query_only").fetchone()[0]),
+        )
+        if ram_views is not None:
+            return ram_views
+    if fact_entity is not None:
+        return None
     store._query_memory_functions(conn, budget.now)
     # Cheapest gates first: a stale base costs one COUNT to refuse, while enumerating the scope
     # costs a few hundred milliseconds.  Asking the gram index first keeps that state at "no work"
@@ -415,6 +439,8 @@ def _index_views(terms, windows, domain, cluster, budget):
                 df=df, total=total, now=budget.now,
             )
             budget.retain(sum(len(json.dumps(item)) for item in ordered), len(ordered))
+        if display_groups and result_limits is not None:
+            view = store._aggregate_memory_display(view, result_limits[len(results)])
         results.append(view)
     budget.rows = total
     runtime.generation('memory_scope', {
@@ -445,12 +471,20 @@ def search_views(terms, windows, *, domain, cluster, now=None,
     heaps = [[] for _ in windows]
     conn = store.get_connection()
     try:
-        if (domain or cluster) and _fact_entity is None and not _display_groups:
+        if domain or cluster:
             # The fast path answers both axes from index columns; the scan stays the reference
             # implementation and the fallback whenever the accelerators or the gram base are missing.
             try:
                 with runtime.timed_stage('memory_scope_total'), _read_snapshot(conn):
-                    views = _index_views(terms, windows, domain, cluster, budget)
+                    if _fact_entity is None and not _display_groups:
+                        views = _index_views(terms, windows, domain, cluster, budget)
+                    else:
+                        views = _index_views(
+                            terms, windows, domain, cluster, budget,
+                            fact_entity=_fact_entity,
+                            display_groups=_display_groups,
+                            result_limits=result_limits,
+                        )
             except (sqlite3.Error, OSError, ValueError, KeyError):
                 # Any index-side inconsistency defers to the scan: it is the exact reference
                 # implementation, and a candidate generator that cannot answer must not answer.

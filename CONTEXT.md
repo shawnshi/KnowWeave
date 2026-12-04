@@ -75,13 +75,14 @@ Conflict rules:
 | `vector_lake/wiki_utils.py` | Path resolution, frontmatter, atomic writes, backups |
 | `vector_lake/db_store.py` | SQLite connection pooling, schema initialization, WAL settings, and the trigger-maintained `operational_memory_index` / `operational_memory_gram*` / `page_index_*` read projections |
 | `vector_lake/defense_hook.py` | Pre-flight constraints and guardrails |
-| `vector_lake/native_core.py` | Version-gated loader for optional `vector_lake_core` (`0.2.8` ABI gate) |
+| `vector_lake/native_core.py` | Version-gated loader for optional `vector_lake_core` (`0.2.9` ABI gate) |
 | `vector_lake/skeleton_parser.py` | Parsers for structural validation |
 | `vector_lake/provenance.py` | Tracing entities to raw sources |
 | `vector_lake/tool_entity_dedup.py` | Cross-type entity duplicate checks and name normalization |
 | `vector_lake/tool_bulk_reconciliation.py` | Graph reconciliation |
 | `vector_lake/yaml_utils.py` | YAML helpers |
 | `vector_lake/memory_gram_index.py` | Exact n-gram inverted index over operational memory (base postings + a dirty set that suppresses stale documents) that makes `search_operational_memory` sub-second without changing its ranking; it answers only while nothing is queued, and a rebuild is what clears the queue |
+| `vector_lake/memory_ram_engine.py` | Bounded resident RAM index (`MemoryRamIndex`) over clean n-gram postings and columnar doc metadata (`VECTOR_LAKE_MEMORY_RAM_MAX_BYTES`, default 160 MiB), keyed on SQLite/gram/purpose fingerprints with exact oracle parity and automatic SQLite/scan fallback |
 | `vector_lake/page_index_projection.py` | SQLite projection of `index.json` (node table + ordered edge table + process-wide adjacency cache) so read paths never parse the whole file |
 | `scripts/community_clustering_daemon.py` | Optional operator-invoked Louvain analysis; not scheduled by watchdog |
 | `schema.md` | Wiki and runtime memory contract |

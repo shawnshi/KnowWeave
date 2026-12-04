@@ -36,13 +36,13 @@ HAVE_CORE = vector_lake_core is not None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-_PPR_INDEX: dict = {"generation": None, "adj": None, "index": None}
+_PPR_INDEX_MAX_ENTRIES = 8
+_PPR_INDEX: dict = {"generation": None, "adj": None, "index": None, "entries": OrderedDict()}
 _PPR_INDEX_LOCK = threading.Lock()
 
 
 def _ppr_index(adj, generation: int):
-    """Cache a graph snapshot by its actual adjacency object and projection generation."""
-    global _PPR_INDEX
+    """Cache bounded graph snapshots by generation and adjacency object identity."""
     core = vector_lake_core
     if core is None:
         raise RuntimeError("Prepared PPR requires the native core")
@@ -52,13 +52,30 @@ def _ppr_index(adj, generation: int):
     with _PPR_INDEX_LOCK:
         if not isinstance(adj, dict) and not _pip.scoped_adjacency_is_cached(adj):
             return core.PprIndex(dict(adj))
-        cached = _PPR_INDEX
-        # A strong reference distinguishes file generations without recycled IDs.
-        if cached["generation"] != generation or cached.get("adj") is not adj or cached["index"] is None:
-            cached = {"generation": generation, "adj": adj,
-                      "index": core.PprIndex(adj if isinstance(adj, dict) else dict(adj))}
-            _PPR_INDEX = cached
-        return cached["index"]
+        entries = _PPR_INDEX.get("entries")
+        if not isinstance(entries, OrderedDict):
+            entries = OrderedDict()
+            _PPR_INDEX["entries"] = entries
+        for existing_key in [k for k in entries if k[0] != generation]:
+            entries.pop(existing_key, None)
+        cache_key = (generation, id(adj))
+        cached = entries.get(cache_key)
+        # Strong reference distinguishes live objects without recycled-id aliasing.
+        if cached is not None and cached[0] is adj:
+            entries.move_to_end(cache_key)
+            _PPR_INDEX["generation"] = generation
+            _PPR_INDEX["adj"] = adj
+            _PPR_INDEX["index"] = cached[1]
+            return cached[1]
+        index = core.PprIndex(adj if isinstance(adj, dict) else dict(adj))
+        entries[cache_key] = (adj, index)
+        entries.move_to_end(cache_key)
+        while len(entries) > _PPR_INDEX_MAX_ENTRIES:
+            entries.popitem(last=False)
+        _PPR_INDEX["generation"] = generation
+        _PPR_INDEX["adj"] = adj
+        _PPR_INDEX["index"] = index
+        return index
 log = logging.getLogger("vector-lake-tool-search")
 
 BUDGET_SHARES = {
@@ -1129,11 +1146,17 @@ def _entity_name_positions(query: str, candidates: list[tuple[float, dict]]) -> 
 
 def _name_entry_candidates(query, catalog, domain, cluster, include_history, filter_expr):
     """Read the filtered directory, retaining at most the existing lexical candidate depth."""
-    reader = getattr(catalog, 'iter_name_fields', None)
-    if reader is None:
-        return {}
+    matcher_fn = getattr(catalog, 'match_name_entries', None)
+    if callable(matcher_fn):
+        rows = matcher_fn(query)
+        close_rows = lambda: None
+    else:
+        reader = getattr(catalog, 'iter_name_fields', None)
+        if reader is None:
+            return {}
+        rows = reader()
+        close_rows = rows.close
     matches = {}
-    rows = reader()
     try:
         for key, node in rows:
             runtime.checkpoint()
@@ -1148,7 +1171,7 @@ def _name_entry_candidates(query, catalog, domain, cluster, include_history, fil
             if len(matches) >= _candidate_depth():
                 break
     finally:
-        rows.close()
+        close_rows()
     return matches
 
 
@@ -1662,8 +1685,6 @@ def _search_scored_pages(
         _record([], [], error="No valid search tokens.")
         return [], [], "No valid search tokens."
 
-    intent = _keyword_intent(query)
-    
     # PHASE 2 FTS5 + VECTOR HYBRID QUERY
     hybrid_scores = {}
     vector_notes = []

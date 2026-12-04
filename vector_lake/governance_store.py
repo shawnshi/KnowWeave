@@ -65,14 +65,16 @@ MEMORY_EVALUATION_CACHE_LIMIT = 4096
 
 def get_purpose_vectors() -> dict:
     global _PURPOSE_VECTORS_CACHE, _PURPOSE_VECTORS_MTIME, _PURPOSE_VECTORS_PATH
-    path = get_meta_dir() / "purpose_vectors.json"
-    namespace = str(path)
     state = retrieval_runtime.current()
     if state is not None and state.purpose_snapshot is not None:
-        if state.purpose_snapshot[0] == namespace:
+        meta_dir = get_meta_dir()
+        if state.purpose_snapshot[0] == meta_dir:
             retrieval_runtime.counter('purpose_snapshot_hit')
             return state.purpose_snapshot[1]
         state.memory_evaluations.clear()
+    meta_dir = get_meta_dir()
+    path = meta_dir / "purpose_vectors.json"
+    namespace = str(path)
     with _PURPOSE_VECTORS_LOCK:
         current_mtime = path.stat().st_mtime if path.exists() else 0
         if (_PURPOSE_VECTORS_CACHE is None or _PURPOSE_VECTORS_PATH != namespace
@@ -89,7 +91,7 @@ def get_purpose_vectors() -> dict:
             _PURPOSE_VECTORS_PATH = namespace
         vectors = _PURPOSE_VECTORS_CACHE
     if state is not None:
-        state.purpose_snapshot = (namespace, vectors)
+        state.purpose_snapshot = (meta_dir, vectors)
         retrieval_runtime.counter('purpose_snapshot_load')
     return vectors
 
@@ -1957,34 +1959,48 @@ def search_operational_memory(
     terms = _query_terms(query)
     from vector_lake.page_index_projection import _fact_entity_context
     entity = _fact_entity_context(query, domain, cluster)
-    if domain or cluster or entity is not None or _display_groups:
-        # Alignment needs payload identity before LIMIT, with unchanged full-scope DF and budgets.
+    if domain or cluster:
+        # Scoped queries (including _fact_entity and _display_groups) enter scoped_memory_search
+        # so its _index_views hook governs both the RAM engine and SQLite/scan paths cleanly.
         from vector_lake.scoped_memory_search import search_views
         return search_views(
             terms, [(top_k, include_history, allowed_types)], domain=domain, cluster=cluster, now=now,
             _fact_entity=entity, _display_groups=_display_groups,
         )[0]
     backend = _memory_search_backend()
+    if backend == "gram":
+        from vector_lake import memory_ram_engine
+        ram_views = memory_ram_engine.search_memory_ram(
+            get_connection(),
+            terms,
+            [(top_k, include_history, allowed_types)],
+            domain=None,
+            cluster=None,
+            now=now,
+            fact_entity=entity,
+            display_groups=_display_groups,
+        )
+        if ram_views is not None:
+            return ram_views[0]
+    if entity is not None:
+        from vector_lake.scoped_memory_search import search_views
+        return search_views(
+            terms, [(top_k, include_history, allowed_types)], domain=None, cluster=None, now=now,
+            _fact_entity=entity, _display_groups=_display_groups,
+        )[0]
 
     if backend == "legacy":
         memories = _load_memory_items()
         df, total = _memory_term_frequencies(memories, terms), len(memories)
-        return score_memory_items(
-            memories, terms, top_k,
+        scored = score_memory_items(
+            memories, terms, max(top_k * MEMORY_SEARCH_RESULT_WINDOW, top_k + 16) if _display_groups else top_k,
             allowed_types=allowed_types, include_history=include_history, df=df, total=total, now=now,
         )
+        return _aggregate_memory_display(scored, top_k) if _display_groups else scored
 
-    # Creating the projection, its triggers and the initial backfill is memoised
-    # per database path inside db_store.  The reconciliation that follows is
-    # short-circuited by a data_version/total_changes guard, so in steady state
-    # the self-healing check costs two constant-time reads -- and it lives inside
-    # the guard because a projection that has been dropped outright must degrade
-    # to the full scan rather than raise from the repair attempt.
-    window = max(top_k * MEMORY_SEARCH_RESULT_WINDOW, top_k + 16)
-    # The corpus frequencies come from the postings, once, and are handed to every scorer below.
-    # Deriving them from whatever collection a caller happens to pass is how a *window* of
-    # candidates became the corpus: each candidate was then weighted against the other candidates
-    # in its own window, and the returned order stopped being the index's order.
+    orig_top_k = top_k
+    eff_top_k = max(top_k * MEMORY_SEARCH_RESULT_WINDOW, top_k + 16) if _display_groups else top_k
+    window = max(eff_top_k * MEMORY_SEARCH_RESULT_WINDOW, eff_top_k + 16)
     df, total = _memory_corpus_frequencies(terms)
     try:
         initialize_meta_store()
@@ -1995,10 +2011,11 @@ def search_operational_memory(
             if memory_ids is not None:
                 if not memory_ids:
                     return []
-                return score_memory_items(
-                    _memory_payloads(memory_ids), terms, top_k,
+                scored = score_memory_items(
+                    _memory_payloads(memory_ids), terms, eff_top_k,
                     allowed_types=allowed_types, include_history=include_history, df=df, total=total, now=now,
                 )
+                return _aggregate_memory_display(scored, orig_top_k) if _display_groups else scored
             log.info(
                 "Memory gram index is not usable; answering from the projected scan "
                 "(run rebuild_memory_gram_index to restore the indexed path)."
@@ -2012,33 +2029,31 @@ def search_operational_memory(
             type(exc).__name__, exc,
         )
         memories = _load_memory_items()
-        return score_memory_items(
-            memories, terms, top_k,
+        scored = score_memory_items(
+            memories, terms, eff_top_k,
             allowed_types=allowed_types, include_history=include_history,
             df=_memory_term_frequencies(memories, terms), total=len(memories), now=now,
         )
+        return _aggregate_memory_display(scored, orig_top_k) if _display_groups else scored
 
     if not memory_ids:
-        # An empty result is legitimate (nothing matched).  An empty memory store
-        # with canonical claims present is not: that is the bootstrap case the
-        # legacy path repaired by rebuilding memory from claims.
         if not get_connection().execute("SELECT COUNT(*) FROM operational_memory").fetchone()[0]:
             refreshed = rebuild_operational_memory() if load_claims().get("items") else None
             if refreshed and refreshed.get("items"):
                 items = list(refreshed["items"].values())
-                return score_memory_items(
-                    items, terms, top_k,
+                scored = score_memory_items(
+                    items, terms, eff_top_k,
                     allowed_types=allowed_types, include_history=include_history,
                     df=_memory_term_frequencies(items, terms), total=len(items), now=now,
                 )
+                return _aggregate_memory_display(scored, orig_top_k) if _display_groups else scored
         return []
 
-    # Re-score the SQL window with the oracle so the returned ordering is the one
-    # the previous implementation produced, not SQL's rounding of it.
-    return score_memory_items(
-        _memory_payloads(memory_ids), terms, top_k,
+    scored = score_memory_items(
+        _memory_payloads(memory_ids), terms, eff_top_k,
         allowed_types=allowed_types, include_history=include_history, df=df, total=total, now=now,
     )
+    return _aggregate_memory_display(scored, orig_top_k) if _display_groups else scored
 
 
 def gram_context(terms: list[str]) -> tuple | None:
@@ -2085,11 +2100,33 @@ def search_memory_packet_views(
     terms = _query_terms(query)
     from vector_lake.page_index_projection import _fact_entity_context
     entity = _fact_entity_context(query, domain, cluster)
-    if domain or cluster or entity is not None or _display_groups:
+    if domain or cluster:
         from vector_lake.scoped_memory_search import search_views
         active, history = search_views(
             terms, [(active_top_k, False, None), (history_top_k, True, None)],
             domain=domain, cluster=cluster, now=now,
+            _fact_entity=entity, _display_groups=_display_groups,
+        )
+        return active, history
+    if _memory_search_backend() == "gram":
+        from vector_lake import memory_ram_engine
+        ram_views = memory_ram_engine.search_memory_ram(
+            get_connection(),
+            terms,
+            [(active_top_k, False, None), (history_top_k, True, None)],
+            domain=None,
+            cluster=None,
+            now=now,
+            fact_entity=entity,
+            display_groups=_display_groups,
+        )
+        if ram_views is not None:
+            return ram_views[0], ram_views[1]
+    if entity is not None:
+        from vector_lake.scoped_memory_search import search_views
+        active, history = search_views(
+            terms, [(active_top_k, False, None), (history_top_k, True, None)],
+            domain=None, cluster=None, now=now,
             _fact_entity=entity, _display_groups=_display_groups,
         )
         return active, history
@@ -2099,22 +2136,25 @@ def search_memory_packet_views(
         # the two calls differ only in the row filter and the window size.
         df = _memory_term_frequencies(memories, terms) if terms else None
         total = len(memories)
-        return (
-            score_memory_items(
-                memories, terms, active_top_k, include_history=False, df=df, total=total, now=now
-            ),
-            score_memory_items(
-                memories, terms, history_top_k, include_history=True, df=df, total=total, now=now
-            ),
+        active_k = max(active_top_k * MEMORY_SEARCH_RESULT_WINDOW, active_top_k + 16) if _display_groups else active_top_k
+        history_k = max(history_top_k * MEMORY_SEARCH_RESULT_WINDOW, history_top_k + 16) if _display_groups else history_top_k
+        active = score_memory_items(
+            memories, terms, active_k, include_history=False, df=df, total=total, now=now
         )
+        history = score_memory_items(
+            memories, terms, history_k, include_history=True, df=df, total=total, now=now
+        )
+        if _display_groups:
+            return _aggregate_memory_display(active, active_top_k), _aggregate_memory_display(history, history_top_k)
+        return active, history
     # One pass over the postings serves both windows: the packet runs them on every request, and
     # each document-frequency + relevance pass is ~200 ms for a 33-term query on the live corpus.
     context = gram_context(terms) if _memory_search_backend() == "gram" else None
     return (
         search_operational_memory(query, top_k=active_top_k, include_history=False,
-                                  _gram_context=context, _now=now),
+                                  _gram_context=context, _now=now, _display_groups=_display_groups),
         search_operational_memory(query, top_k=history_top_k, include_history=True,
-                                  _gram_context=context, _now=now),
+                                  _gram_context=context, _now=now, _display_groups=_display_groups),
     )
 
 

@@ -1,0 +1,1472 @@
+use pyo3::prelude::*;
+use pyo3::types::PyTuple;
+use rayon::prelude::*;
+use serde::Deserialize;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
+
+const FIELD_WEIGHTS: [u32; 16] = [0, 4, 3, 7, 1, 5, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+
+// Exact match to governance_store.VALIDITY_FACTORS:
+//  0: active -> 1.0
+//  1: provisional -> 0.85
+//  2: expiring-soon -> 0.85
+//  3: needs-review -> 0.72
+//  4: review-due -> 0.6
+//  5: unsupported -> 0.42
+//  6: conflicted -> 0.18
+//  7: superseded -> 0.08
+//  8: expired -> 0.0
+//  9: archived -> 0.0
+// 10: not-yet-valid -> 0.0
+// 11: fallback -> 0.5
+const VALIDITY_FACTORS: [f64; 12] = [
+    1.0, 0.85, 0.85, 0.72, 0.6, 0.42, 0.18, 0.08, 0.0, 0.0, 0.0, 0.5,
+];
+
+const FLAG_HAS_CONFIDENCE: u8 = 1 << 0;
+const FLAG_NEEDS_PYTHON_EVAL: u8 = 1 << 1;
+
+#[inline]
+fn round4(x: f64) -> f64 {
+    (x * 10000.0).round_ties_even() / 10000.0
+}
+
+#[inline]
+fn idf_weight(df: u32, total_docs: u32) -> f64 {
+    let total = (total_docs as f64).max(1.0);
+    if df == 0 {
+        return 0.0;
+    }
+    (1.0 + total / (df as f64)).ln()
+}
+
+fn validity_code_from_str(s: &str) -> u8 {
+    match s {
+        "active" => 0,
+        "provisional" => 1,
+        "expiring-soon" => 2,
+        "needs-review" => 3,
+        "review-due" => 4,
+        "unsupported" => 5,
+        "conflicted" => 6,
+        "superseded" => 7,
+        "expired" => 8,
+        "archived" => 9,
+        "not-yet-valid" => 10,
+        _ => 11,
+    }
+}
+
+#[inline]
+fn is_hidden_validity(code: u8) -> bool {
+    matches!(code, 7 | 8 | 9 | 10)
+}
+
+fn parse_iso_utc_micros(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Fast ISO-8601 parser supporting YYYY-MM-DD[T| ]HH:MM[:SS[.ffffff]][Z|+HH:MM|-HH:MM]
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let mut hour = 0i64;
+    let mut minute = 0i64;
+    let mut second = 0i64;
+    let mut micros = 0i64;
+    let mut tz_offset_secs = 0i64;
+
+    if bytes.len() > 10 {
+        if bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ' {
+            return None;
+        }
+        let mut idx = 11usize;
+        if idx + 5 > bytes.len() || bytes[idx + 2] != b':' {
+            return None;
+        }
+        hour = s.get(idx..idx + 2)?.parse().ok()?;
+        minute = s.get(idx + 3..idx + 5)?.parse().ok()?;
+        idx += 5;
+        if idx < bytes.len() && bytes[idx] == b':' {
+            idx += 1;
+            if idx + 2 > bytes.len() {
+                return None;
+            }
+            second = s.get(idx..idx + 2)?.parse().ok()?;
+            idx += 2;
+            if idx < bytes.len() && bytes[idx] == b'.' {
+                idx += 1;
+                let frac_start = idx;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                let frac = s.get(frac_start..idx)?;
+                if !frac.is_empty() {
+                    let mut val = 0i64;
+                    let mut digits = 0;
+                    for &b in frac.as_bytes().iter().take(6) {
+                        val = val * 10 + (b - b'0') as i64;
+                        digits += 1;
+                    }
+                    while digits < 6 {
+                        val *= 10;
+                        digits += 1;
+                    }
+                    micros = val;
+                }
+            }
+        }
+        if idx < bytes.len() {
+            let tz = &s[idx..];
+            if tz == "Z" || tz == "z" {
+                tz_offset_secs = 0;
+            } else if tz.starts_with('+') || tz.starts_with('-') {
+                let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
+                let rest = &tz[1..];
+                if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+                    let th: i64 = rest[0..2].parse().ok()?;
+                    let tm: i64 = rest[3..5].parse().ok()?;
+                    tz_offset_secs = sign * (th * 3600 + tm * 60);
+                } else if rest.len() == 4 {
+                    let th: i64 = rest[0..2].parse().ok()?;
+                    let tm: i64 = rest[2..4].parse().ok()?;
+                    tz_offset_secs = sign * (th * 3600 + tm * 60);
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let total_secs = days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
+    Some(total_secs * 1_000_000 + micros)
+}
+
+#[inline]
+fn days_from_civil(mut y: i64, m: i64, d: i64) -> i64 {
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<serde_json::Value>),
+}
+
+#[derive(Deserialize)]
+struct RawMemoryPayload {
+    #[serde(default)]
+    memory_key: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    source_page: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    validity_state: Option<String>,
+    #[serde(default)]
+    freshness_tier: Option<String>,
+    #[serde(default)]
+    evidence_support: Option<String>,
+    #[serde(default)]
+    evidence_ids: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    verified_evidence_ids: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    contradicts_claim_ids: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    subject_entity_ids: Option<StringOrVec>,
+    #[serde(default)]
+    confidence: Option<serde_json::Value>,
+    #[serde(default)]
+    authority_score: Option<serde_json::Value>,
+    #[serde(default)]
+    importance_score: Option<serde_json::Value>,
+    #[serde(default)]
+    reinforcement_count: Option<serde_json::Value>,
+    #[serde(default)]
+    memory_score: Option<serde_json::Value>,
+    #[serde(default)]
+    ttl_days: Option<serde_json::Value>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    valid_from: Option<serde_json::Value>,
+    #[serde(default)]
+    valid_to: Option<serde_json::Value>,
+    #[serde(default)]
+    review_after: Option<serde_json::Value>,
+    #[serde(default)]
+    supersession_bases: Option<serde_json::Value>,
+}
+
+fn json_as_f64(v: Option<&serde_json::Value>, default: f64) -> f64 {
+    match v {
+        Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(default),
+        Some(serde_json::Value::String(s)) => s.parse::<f64>().unwrap_or(default),
+        Some(serde_json::Value::Bool(b)) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => default,
+    }
+}
+
+fn json_as_i64(v: Option<&serde_json::Value>, default: i64) -> i64 {
+    match v {
+        Some(serde_json::Value::Number(n)) => {
+            n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(default)
+        }
+        Some(serde_json::Value::String(s)) => s.parse::<i64>().unwrap_or(default),
+        Some(serde_json::Value::Bool(b)) => {
+            if *b {
+                1
+            } else {
+                0
+            }
+        }
+        _ => default,
+    }
+}
+
+fn json_is_truthy_nonnull(v: &Option<serde_json::Value>) -> bool {
+    match v {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(_)) => true,
+    }
+}
+
+fn infer_static_validity_code(p: &RawMemoryPayload, default_code: u8) -> u8 {
+    let raw_state = p.validity_state.as_deref().unwrap_or("active").to_ascii_lowercase();
+    if raw_state == "expired" || raw_state == "archived" {
+        return validity_code_from_str(&raw_state);
+    }
+    let holds = raw_state == "superseded";
+    let base_code = if p.evidence_ids.is_some() {
+        let status = p.status.as_deref().unwrap_or("Active").to_ascii_lowercase();
+        if status == "deprecated" || status == "archived" || status == "inactive" {
+            8 // expired
+        } else if p.contradicts_claim_ids.as_ref().map_or(false, |c| !c.is_empty()) {
+            6 // conflicted
+        } else {
+            let ev_ids = p.evidence_ids.as_ref().unwrap();
+            if ev_ids.is_empty() {
+                5 // unsupported
+            } else {
+                let support = p.evidence_support.as_deref().unwrap_or("");
+                let ver_ids = p.verified_evidence_ids.as_deref().unwrap_or(&[]);
+                let has_verified = support == "verified"
+                    && ver_ids.iter().any(|v| ev_ids.iter().any(|e| e == v));
+                if !has_verified {
+                    3 // needs-review
+                } else {
+                    let tier = p.freshness_tier.as_deref().unwrap_or("unknown").to_ascii_lowercase();
+                    if matches!(tier.as_str(), "volatile" | "breaking" | "fast-changing") {
+                        3 // needs-review
+                    } else {
+                        let conf = json_as_f64(p.confidence.as_ref(), 0.0);
+                        if conf < 0.55 {
+                            1 // provisional
+                        } else {
+                            0 // active
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let status = p.status.as_deref().unwrap_or("Active").to_ascii_lowercase();
+        if status == "deprecated" || status == "archived" || status == "inactive" {
+            8 // expired
+        } else if holds {
+            3 // needs-review (unless base_validity_state overridden -> handled by needs_python_eval if unusual)
+        } else {
+            default_code
+        }
+    };
+    if holds {
+        7
+    } else {
+        base_code
+    }
+}
+
+struct ParsedDoc {
+    doc: u32,
+    memory_id: String,
+    memory_type: String,
+    domain: String,
+    cluster: String,
+    source_page_key: String,
+    subjects: Vec<String>,
+    confidence: f64,
+    authority: f64,
+    base_importance: f64,
+    reinforcement: f64,
+    updated_us: i64,
+    ttl_days: f64,
+    updated_rank: f64,
+    validity_code: u8,
+    purpose_hit: u8,
+    stored_score: f64,
+    flags: u8,
+}
+
+fn default_ttl_for_type(mt: &str) -> f64 {
+    match mt {
+        "preference" => 180.0,
+        "decision" => 365.0,
+        "task_state" => 45.0,
+        "fact" => 365.0,
+        _ => 365.0,
+    }
+}
+
+fn source_basename_no_ext(src: &str) -> String {
+    let norm = src.replace('\\', "/");
+    let base = norm.rsplit('/').next().unwrap_or("");
+    if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case(".md") {
+        base[..base.len() - 3].to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HeapKey {
+    rel_bits: u64,
+    mem_bits: u64,
+    rank_bits: u64,
+    doc: u32,
+}
+
+struct HeapItem {
+    total_rel: f64,
+    mem_score: f64,
+    updated_rank: f64,
+    doc: u32,
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.doc == other.doc
+            && self.total_rel == other.total_rel
+            && self.mem_score == other.mem_score
+            && self.updated_rank == other.updated_rank
+    }
+}
+impl Eq for HeapItem {}
+
+struct RankedHeapItem<'a> {
+    item: HeapItem,
+    memory_id: &'a str,
+}
+
+impl<'a> PartialEq for RankedHeapItem<'a> {
+    fn eq(&self, other: &Self) -> bool {
+        self.item == other.item
+    }
+}
+impl<'a> Eq for RankedHeapItem<'a> {}
+
+impl<'a> PartialOrd for RankedHeapItem<'a> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'a> Ord for RankedHeapItem<'a> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .item
+            .total_rel
+            .total_cmp(&self.item.total_rel)
+            .then_with(|| other.item.mem_score.total_cmp(&self.item.mem_score))
+            .then_with(|| other.item.updated_rank.total_cmp(&self.item.updated_rank))
+            .then_with(|| self.memory_id.cmp(other.memory_id))
+    }
+}
+
+struct MemoryRamData {
+    max_doc: usize,
+    live_doc_count: u32,
+    postings_data: Vec<u32>,
+    gram_ranges: HashMap<String, (u32, u32)>,
+
+    present: Vec<u8>,
+    memory_ids: Vec<String>,
+
+    type_names: Vec<String>,
+    type_lookup: HashMap<String, u8>,
+    type_id: Vec<u8>,
+
+    domain_names: Vec<String>,
+    domain_lookup: HashMap<String, u16>,
+    domain_id: Vec<u16>,
+
+    cluster_names: Vec<String>,
+    cluster_lookup: HashMap<String, u16>,
+    cluster_id: Vec<u16>,
+
+    source_page_lookup: HashMap<String, u32>,
+    source_page_id: Vec<u32>,
+
+    subject_lookup: HashMap<String, u32>,
+    subject_offsets: Vec<u32>,
+    subject_ids: Vec<u32>,
+
+    confidence: Vec<f64>,
+    authority: Vec<f64>,
+    base_importance: Vec<f64>,
+    reinforcement: Vec<f64>,
+    updated_us: Vec<i64>,
+    ttl_days: Vec<f64>,
+    updated_rank: Vec<f64>,
+    validity_code: Vec<u8>,
+    purpose_hit: Vec<u8>,
+    stored_score: Vec<f64>,
+    flags: Vec<u8>,
+
+    dynamic_docs: Vec<u32>,
+    byte_size: usize,
+}
+
+#[pyclass]
+pub struct MemoryRamIndex {
+    inner: Arc<MemoryRamData>,
+}
+
+#[pyclass]
+pub struct MemoryRamIndexBuilder {
+    max_doc: usize,
+    max_bytes: usize,
+    approx_bytes: usize,
+    purpose_keywords: Vec<String>,
+
+    postings_data: Vec<u32>,
+    gram_ranges: HashMap<String, (u32, u32)>,
+
+    present: Vec<u8>,
+    memory_ids: Vec<String>,
+    type_names: Vec<String>,
+    type_lookup: HashMap<String, u8>,
+    type_id: Vec<u8>,
+    domain_names: Vec<String>,
+    domain_lookup: HashMap<String, u16>,
+    domain_id: Vec<u16>,
+    cluster_names: Vec<String>,
+    cluster_lookup: HashMap<String, u16>,
+    cluster_id: Vec<u16>,
+    source_page_lookup: HashMap<String, u32>,
+    source_page_next: u32,
+    source_page_id: Vec<u32>,
+    subject_lookup: HashMap<String, u32>,
+    subject_next: u32,
+    doc_subjects: Vec<Vec<u32>>,
+
+    confidence: Vec<f64>,
+    authority: Vec<f64>,
+    base_importance: Vec<f64>,
+    reinforcement: Vec<f64>,
+    updated_us: Vec<i64>,
+    ttl_days: Vec<f64>,
+    updated_rank: Vec<f64>,
+    validity_code: Vec<u8>,
+    purpose_hit: Vec<u8>,
+    stored_score: Vec<f64>,
+    flags: Vec<u8>,
+    live_doc_count: u32,
+    dynamic_docs: Vec<u32>,
+    finished: bool,
+}
+
+#[pymethods]
+impl MemoryRamIndexBuilder {
+    #[new]
+    pub fn new(max_doc: u32, max_bytes: usize, purpose_keywords: Vec<String>) -> Self {
+        let len = (max_doc as usize).saturating_add(1);
+        let fixed_cols_bytes = len * (
+            1 // present
+            + 24 // String header for memory_ids
+            + 1 + 2 + 2 + 4 // type, domain, cluster, source_page
+            + 8 * 7 // 7 f64 cols
+            + 8 // updated_us
+            + 1 + 1 + 1 // validity_code, purpose_hit, flags
+            + 4 // subject_offsets
+        );
+        let mut type_names = Vec::new();
+        let mut type_lookup = HashMap::new();
+        type_names.push(String::new());
+        type_lookup.insert(String::new(), 0);
+
+        let mut domain_names = Vec::new();
+        let mut domain_lookup = HashMap::new();
+        domain_names.push(String::new());
+        domain_lookup.insert(String::new(), 0);
+
+        let mut cluster_names = Vec::new();
+        let mut cluster_lookup = HashMap::new();
+        cluster_names.push(String::new());
+        cluster_lookup.insert(String::new(), 0);
+
+        MemoryRamIndexBuilder {
+            max_doc: len,
+            max_bytes,
+            approx_bytes: fixed_cols_bytes,
+            purpose_keywords: purpose_keywords
+                .into_iter()
+                .map(|k| k.to_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect(),
+            postings_data: Vec::new(),
+            gram_ranges: HashMap::new(),
+            present: vec![0; len],
+            memory_ids: vec![String::new(); len],
+            type_names,
+            type_lookup,
+            type_id: vec![0; len],
+            domain_names,
+            domain_lookup,
+            domain_id: vec![0; len],
+            cluster_names,
+            cluster_lookup,
+            cluster_id: vec![0; len],
+            source_page_lookup: HashMap::new(),
+            source_page_next: 1,
+            source_page_id: vec![0; len],
+            subject_lookup: HashMap::new(),
+            subject_next: 1,
+            doc_subjects: vec![Vec::new(); len],
+            confidence: vec![0.0; len],
+            authority: vec![0.0; len],
+            base_importance: vec![0.0; len],
+            reinforcement: vec![0.0; len],
+            updated_us: vec![i64::MIN; len],
+            ttl_days: vec![365.0; len],
+            updated_rank: vec![0.0; len],
+            validity_code: vec![0; len],
+            purpose_hit: vec![0; len],
+            stored_score: vec![0.0; len],
+            flags: vec![0; len],
+            live_doc_count: 0,
+            dynamic_docs: Vec::new(),
+            finished: false,
+        }
+    }
+
+    pub fn add_grams(&mut self, py: Python<'_>, rows: Vec<(String, Vec<u8>)>) -> bool {
+        py.detach(|| {
+            if self.approx_bytes > self.max_bytes {
+                return false;
+            }
+            for (gram, blob) in rows {
+                if blob.len() % 4 != 0 {
+                    continue;
+                }
+                let count = blob.len() / 4;
+                // Account for decoded postings u32 + HashMap entry overhead (~48 bytes + string len)
+                let add_bytes = count * 4 + 48 + gram.len();
+                if self.approx_bytes + add_bytes > self.max_bytes {
+                    return false;
+                }
+                let offset = self.postings_data.len() as u32;
+                self.postings_data.reserve(count);
+                for chunk in blob.chunks_exact(4) {
+                    self.postings_data.push(u32::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                    ]));
+                }
+                self.gram_ranges.insert(gram, (offset, count as u32));
+                self.approx_bytes += add_bytes;
+            }
+            true
+        })
+    }
+
+    /// Parse raw JSON rows in parallel using Rayon and populate dense doc columns.
+    /// Input tuple: `(doc, memory_id, memory_type, effective_domain, effective_cluster, updated_rank, raw_json_bytes)`
+    pub fn add_raw_docs(
+        &mut self,
+        py: Python<'_>,
+        rows: Vec<(u32, String, String, String, String, f64, Vec<u8>)>,
+    ) -> PyResult<bool> {
+        let keywords = self.purpose_keywords.clone();
+        let parsed: Vec<ParsedDoc> = py.detach(|| {
+            rows.into_par_iter()
+                .filter_map(|(doc, memory_id, memory_type, domain, cluster, updated_rank, raw)| {
+                    let p: RawMemoryPayload = match serde_json::from_slice(&raw) {
+                        Ok(val) => val,
+                        Err(_) => return None,
+                    };
+                    let mt = memory_type.to_ascii_lowercase();
+                    let dom = domain.to_ascii_lowercase();
+                    let clu = cluster.to_ascii_lowercase();
+
+                    let has_conf = p.confidence.is_some();
+                    let conf = json_as_f64(p.confidence.as_ref(), 0.72);
+                    let auth = json_as_f64(p.authority_score.as_ref(), 0.65);
+                    let base_imp = json_as_f64(p.importance_score.as_ref(), 0.55);
+                    let reinf_cnt = json_as_i64(p.reinforcement_count.as_ref(), 0).max(0) as f64;
+                    let reinf = (1.0f64 + reinf_cnt).ln() / 8.0f64.ln();
+                    let reinf = if reinf > 1.0 { 1.0 } else { reinf };
+
+                    let ttl_val = json_as_f64(p.ttl_days.as_ref(), default_ttl_for_type(&mt));
+                    let ttl_days = if ttl_val >= 1.0 { ttl_val } else { 1.0 };
+
+                    let updated_us = p
+                        .updated_at
+                        .as_deref()
+                        .and_then(parse_iso_utc_micros)
+                        .or_else(|| p.created_at.as_deref().and_then(parse_iso_utc_micros))
+                        .unwrap_or(i64::MIN);
+
+                    let needs_py = json_is_truthy_nonnull(&p.valid_from)
+                        || json_is_truthy_nonnull(&p.valid_to)
+                        || json_is_truthy_nonnull(&p.review_after)
+                        || json_is_truthy_nonnull(&p.supersession_bases);
+
+                    let raw_vcode =
+                        validity_code_from_str(&p.validity_state.as_deref().unwrap_or("active").to_ascii_lowercase());
+                    let vcode = if needs_py {
+                        raw_vcode
+                    } else {
+                        infer_static_validity_code(&p, raw_vcode)
+                    };
+
+                    let mut purpose_hit = 0u8;
+                    if !keywords.is_empty() {
+                        let text_l = p.text.as_deref().unwrap_or("").to_lowercase();
+                        let key_l = p.memory_key.as_deref().unwrap_or("").to_lowercase();
+                        for kw in &keywords {
+                            if text_l.contains(kw) || key_l.contains(kw) {
+                                purpose_hit = 1;
+                                break;
+                            }
+                        }
+                    }
+
+                    let stored_score = json_as_f64(p.memory_score.as_ref(), 0.0);
+                    let source_page_key = p.source_page.as_deref().map(source_basename_no_ext).unwrap_or_default();
+                    let subjects = match p.subject_entity_ids {
+                        Some(StringOrVec::One(s)) => vec![s],
+                        Some(StringOrVec::Many(vec)) => vec
+                            .into_iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+
+                    let mut flags = 0u8;
+                    if has_conf || vcode != raw_vcode {
+                        flags |= FLAG_HAS_CONFIDENCE;
+                    }
+                    if needs_py {
+                        flags |= FLAG_NEEDS_PYTHON_EVAL;
+                    }
+
+                    Some(ParsedDoc {
+                        doc,
+                        memory_id,
+                        memory_type: mt,
+                        domain: dom,
+                        cluster: clu,
+                        source_page_key,
+                        subjects,
+                        confidence: conf,
+                        authority: auth,
+                        base_importance: base_imp,
+                        reinforcement: reinf,
+                        updated_us,
+                        ttl_days,
+                        updated_rank,
+                        validity_code: vcode,
+                        purpose_hit,
+                        stored_score,
+                        flags,
+                    })
+                })
+                .collect()
+        });
+
+        for item in parsed {
+            let idx = item.doc as usize;
+            if idx >= self.max_doc {
+                continue;
+            }
+            let add_bytes = item.memory_id.len() + item.subjects.len() * 4;
+            if self.approx_bytes + add_bytes > self.max_bytes {
+                return Ok(false);
+            }
+            self.approx_bytes += add_bytes;
+
+            if self.present[idx] == 0 {
+                self.present[idx] = 1;
+                self.live_doc_count += 1;
+            }
+            self.memory_ids[idx] = item.memory_id;
+
+            let tid = if let Some(&id) = self.type_lookup.get(&item.memory_type) {
+                id
+            } else {
+                let id = self.type_names.len() as u8;
+                self.type_names.push(item.memory_type.clone());
+                self.type_lookup.insert(item.memory_type, id);
+                id
+            };
+            self.type_id[idx] = tid;
+
+            let did = if let Some(&id) = self.domain_lookup.get(&item.domain) {
+                id
+            } else {
+                let id = self.domain_names.len() as u16;
+                self.domain_names.push(item.domain.clone());
+                self.domain_lookup.insert(item.domain, id);
+                id
+            };
+            self.domain_id[idx] = did;
+
+            let cid = if let Some(&id) = self.cluster_lookup.get(&item.cluster) {
+                id
+            } else {
+                let id = self.cluster_names.len() as u16;
+                self.cluster_names.push(item.cluster.clone());
+                self.cluster_lookup.insert(item.cluster, id);
+                id
+            };
+            self.cluster_id[idx] = cid;
+
+            if !item.source_page_key.is_empty() {
+                let spid = if let Some(&id) = self.source_page_lookup.get(&item.source_page_key) {
+                    id
+                } else {
+                    let id = self.source_page_next;
+                    self.source_page_next += 1;
+                    self.source_page_lookup.insert(item.source_page_key, id);
+                    id
+                };
+                self.source_page_id[idx] = spid;
+            }
+
+            if !item.subjects.is_empty() {
+                let mut sids = Vec::with_capacity(item.subjects.len());
+                for s in item.subjects {
+                    let sid = if let Some(&id) = self.subject_lookup.get(&s) {
+                        id
+                    } else {
+                        let id = self.subject_next;
+                        self.subject_next += 1;
+                        self.subject_lookup.insert(s, id);
+                        id
+                    };
+                    sids.push(sid);
+                }
+                self.doc_subjects[idx] = sids;
+            }
+
+            self.confidence[idx] = item.confidence;
+            self.authority[idx] = item.authority;
+            self.base_importance[idx] = item.base_importance;
+            self.reinforcement[idx] = item.reinforcement;
+            self.updated_us[idx] = item.updated_us;
+            self.ttl_days[idx] = item.ttl_days;
+            self.updated_rank[idx] = item.updated_rank;
+            self.validity_code[idx] = item.validity_code;
+            self.purpose_hit[idx] = item.purpose_hit;
+            self.stored_score[idx] = item.stored_score;
+            self.flags[idx] = item.flags;
+            if (item.flags & FLAG_NEEDS_PYTHON_EVAL) != 0 {
+                self.dynamic_docs.push(item.doc);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn finish(&mut self) -> PyResult<MemoryRamIndex> {
+        if self.finished {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "MemoryRamIndexBuilder already finished",
+            ));
+        }
+        self.finished = true;
+
+        let mut subject_offsets = Vec::with_capacity(self.max_doc + 1);
+        let mut subject_ids = Vec::new();
+        for sids in std::mem::take(&mut self.doc_subjects) {
+            subject_offsets.push(subject_ids.len() as u32);
+            subject_ids.extend_from_slice(&sids);
+        }
+        subject_offsets.push(subject_ids.len() as u32);
+
+        self.postings_data.shrink_to_fit();
+
+        let data = MemoryRamData {
+            max_doc: self.max_doc,
+            live_doc_count: self.live_doc_count,
+            postings_data: std::mem::take(&mut self.postings_data),
+            gram_ranges: std::mem::take(&mut self.gram_ranges),
+            present: std::mem::take(&mut self.present),
+            memory_ids: std::mem::take(&mut self.memory_ids),
+            type_names: std::mem::take(&mut self.type_names),
+            type_lookup: std::mem::take(&mut self.type_lookup),
+            type_id: std::mem::take(&mut self.type_id),
+            domain_names: std::mem::take(&mut self.domain_names),
+            domain_lookup: std::mem::take(&mut self.domain_lookup),
+            domain_id: std::mem::take(&mut self.domain_id),
+            cluster_names: std::mem::take(&mut self.cluster_names),
+            cluster_lookup: std::mem::take(&mut self.cluster_lookup),
+            cluster_id: std::mem::take(&mut self.cluster_id),
+            source_page_lookup: std::mem::take(&mut self.source_page_lookup),
+            source_page_id: std::mem::take(&mut self.source_page_id),
+            subject_lookup: std::mem::take(&mut self.subject_lookup),
+            subject_offsets,
+            subject_ids,
+            confidence: std::mem::take(&mut self.confidence),
+            authority: std::mem::take(&mut self.authority),
+            base_importance: std::mem::take(&mut self.base_importance),
+            reinforcement: std::mem::take(&mut self.reinforcement),
+            updated_us: std::mem::take(&mut self.updated_us),
+            ttl_days: std::mem::take(&mut self.ttl_days),
+            updated_rank: std::mem::take(&mut self.updated_rank),
+            validity_code: std::mem::take(&mut self.validity_code),
+            purpose_hit: std::mem::take(&mut self.purpose_hit),
+            stored_score: std::mem::take(&mut self.stored_score),
+            flags: std::mem::take(&mut self.flags),
+            dynamic_docs: std::mem::take(&mut self.dynamic_docs),
+            byte_size: self.approx_bytes,
+        };
+
+        Ok(MemoryRamIndex {
+            inner: Arc::new(data),
+        })
+    }
+}
+
+impl MemoryRamData {
+    #[inline]
+    fn in_scope(
+        &self,
+        doc: usize,
+        domain_mask: Option<&[bool]>,
+        cluster_id: Option<u16>,
+    ) -> bool {
+        if let Some(dmask) = domain_mask {
+            let did = self.domain_id[doc] as usize;
+            if did >= dmask.len() || !dmask[did] {
+                return false;
+            }
+        }
+        if let Some(cid) = cluster_id {
+            if self.cluster_id[doc] != cid {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn current_score_and_hidden(&self, doc: usize, now_us: i64, purpose_boost: f64) -> (f64, bool) {
+        let vcode = self.validity_code[doc];
+        let hidden = is_hidden_validity(vcode);
+        if (self.flags[doc] & FLAG_HAS_CONFIDENCE) == 0 {
+            return (self.stored_score[doc], hidden);
+        }
+        let u_us = self.updated_us[doc];
+        let freshness = if u_us == i64::MIN {
+            0.55
+        } else {
+            // Match Python: age_days = max(0, (now - updated_at).days)
+            // Floor division of microseconds diff by 86_400_000_000
+            let age_days = if now_us <= u_us {
+                0i64
+            } else {
+                (now_us - u_us) / 86_400_000_000
+            };
+            round4(0.5f64.powf((age_days as f64) / self.ttl_days[doc]))
+        };
+        let imp = (self.base_importance[doc]
+            + if self.purpose_hit[doc] != 0 {
+                purpose_boost
+            } else {
+                0.0
+            })
+        .min(1.0);
+        let vf = VALIDITY_FACTORS[vcode as usize];
+        let raw = (0.30 * self.confidence[doc]
+            + 0.25 * freshness
+            + 0.20 * self.authority[doc]
+            + 0.15 * imp
+            + 0.10 * self.reinforcement[doc])
+            * vf;
+        (round4(raw), hidden)
+    }
+
+    #[inline]
+    fn entity_fact_status(
+        &self,
+        doc: usize,
+        fact_type_id: Option<u8>,
+        entity_page_id: u32,
+        entity_subject_id: u32,
+    ) -> u8 {
+        // Returns:
+        // 0 = non-fact or source/subject matched (definitely aligned, no text regex needed)
+        // 1 = fact without source/subject match (Python must check _confident_name_mentions)
+        if let Some(fid) = fact_type_id {
+            if self.type_id[doc] != fid {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+        if entity_page_id != 0 && self.source_page_id[doc] == entity_page_id {
+            return 0;
+        }
+        if entity_subject_id != 0 {
+            let start = self.subject_offsets[doc] as usize;
+            let end = self.subject_offsets[doc + 1] as usize;
+            if self.subject_ids[start..end].contains(&entity_subject_id) {
+                return 0;
+            }
+        }
+        1
+    }
+}
+
+#[pymethods]
+impl MemoryRamIndex {
+    pub fn ram_bytes(&self) -> usize {
+        self.inner.byte_size
+    }
+
+    pub fn doc_count(&self) -> u32 {
+        self.inner.live_doc_count
+    }
+
+    pub fn gram_count(&self) -> usize {
+        self.inner.gram_ranges.len()
+    }
+
+    pub fn dynamic_doc_count(&self) -> usize {
+        self.inner.dynamic_docs.len()
+    }
+
+    /// Resolve lowercased domain aliases and optional cluster into compact scope IDs and doc count.
+    #[pyo3(signature = (domains, cluster=None))]
+    pub fn resolve_scope(
+        &self,
+        domains: Vec<String>,
+        cluster: Option<String>,
+    ) -> (Option<Vec<u16>>, Option<u16>, bool, u32) {
+        let data = &self.inner;
+        let dom_ids: Option<Vec<u16>> = if domains.is_empty() {
+            None
+        } else {
+            let mut ids = Vec::new();
+            for d in domains {
+                if let Some(&id) = data.domain_lookup.get(&d.to_ascii_lowercase()) {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                return (Some(Vec::new()), None, true, 0);
+            }
+            Some(ids)
+        };
+
+        let clu_id: Option<u16> = if let Some(c) = cluster {
+            let lc = c.to_ascii_lowercase();
+            if !lc.is_empty() {
+                match data.cluster_lookup.get(&lc) {
+                    Some(&id) => Some(id),
+                    None => return (dom_ids, None, true, 0),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if dom_ids.is_none() && clu_id.is_none() {
+            return (None, None, false, data.live_doc_count);
+        }
+
+        let mut dmask = vec![false; data.domain_names.len()];
+        if let Some(ref ids) = dom_ids {
+            for &id in ids {
+                dmask[id as usize] = true;
+            }
+        }
+        let dmask_opt = dom_ids.as_ref().map(|_| dmask.as_slice());
+
+        let mut count = 0u32;
+        for doc in 0..data.max_doc {
+            if data.present[doc] != 0 && data.in_scope(doc, dmask_opt, clu_id) {
+                count += 1;
+            }
+        }
+        (dom_ids, clu_id, false, count)
+    }
+
+    /// Intersect bigram posting lists in RAM and return matching live doc IDs.
+    #[pyo3(signature = (bigrams, domain_ids=None, cluster_id=None))]
+    pub fn intersect_bigrams(
+        &self,
+        py: Python<'_>,
+        bigrams: Vec<String>,
+        domain_ids: Option<Vec<u16>>,
+        cluster_id: Option<u16>,
+    ) -> Vec<u32> {
+        let data = Arc::clone(&self.inner);
+        py.detach(move || {
+            if bigrams.is_empty() {
+                return Vec::new();
+            }
+            let mut slices: Vec<&[u32]> = Vec::with_capacity(bigrams.len());
+            for b in &bigrams {
+                match data.gram_ranges.get(b) {
+                    Some(&(off, len)) if len > 0 => {
+                        let start = off as usize;
+                        slices.push(&data.postings_data[start..start + len as usize]);
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            slices.sort_by_key(|s| s.len());
+
+            let dmask_vec: Option<Vec<bool>> = domain_ids.map(|ids| {
+                let mut m = vec![false; data.domain_names.len()];
+                for id in ids {
+                    if (id as usize) < m.len() {
+                        m[id as usize] = true;
+                    }
+                }
+                m
+            });
+            let dmask_opt = dmask_vec.as_deref();
+
+            let mut current: Vec<u32> = Vec::with_capacity(slices[0].len());
+            let mut doc = 0u32;
+            for &val in slices[0] {
+                doc = doc.wrapping_add(val >> 4);
+                let idx = doc as usize;
+                if idx < data.max_doc
+                    && data.present[idx] != 0
+                    && (val & 0x0F) != 0
+                    && data.in_scope(idx, dmask_opt, cluster_id)
+                {
+                    current.push(doc);
+                }
+            }
+            if current.is_empty() {
+                return current;
+            }
+
+            let mut next_docs: Vec<u32> = Vec::with_capacity(current.len());
+            for slice in &slices[1..] {
+                next_docs.clear();
+                let mut d = 0u32;
+                let mut pos = 0usize;
+                for &val in *slice {
+                    d = d.wrapping_add(val >> 4);
+                    while pos < current.len() && current[pos] < d {
+                        pos += 1;
+                    }
+                    if pos >= current.len() {
+                        break;
+                    }
+                    if current[pos] == d && (val & 0x0F) != 0 {
+                        next_docs.push(d);
+                        pos += 1;
+                    }
+                }
+                std::mem::swap(&mut current, &mut next_docs);
+                if current.is_empty() {
+                    return current;
+                }
+            }
+            current
+        })
+    }
+
+    /// Execute multi-window operational memory ranking in RAM.
+    ///
+    /// Returns: `(df_map, total_docs, window_candidates, dynamic_docs_in_scope, dynamic_rel)`
+    /// Each entry in `window_candidates[w]` is `(memory_id, needs_entity_text_check)` where
+    /// `needs_entity_text_check` is `false` unless `fact_entity_mode` is true and the doc is
+    /// a `fact` whose `source_page` / `subject_entity_ids` didn't already confirm alignment.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        short_terms,
+        long_term_postings,
+        all_terms,
+        total_docs,
+        domain_ids,
+        cluster_id,
+        windows,
+        now_us,
+        purpose_boost,
+        fact_entity_page=None,
+        fact_entity_id=None,
+        fact_entity_mode=false
+    ))]
+    pub fn search_windows(
+        &self,
+        py: Python<'_>,
+        short_terms: Vec<String>,
+        long_term_postings: Vec<(String, Vec<(u32, u8)>)>,
+        all_terms: Vec<String>,
+        total_docs: u32,
+        domain_ids: Option<Vec<u16>>,
+        cluster_id: Option<u16>,
+        windows: Vec<(usize, bool, Option<Vec<String>>)>,
+        now_us: i64,
+        purpose_boost: f64,
+        fact_entity_page: Option<String>,
+        fact_entity_id: Option<String>,
+        fact_entity_mode: bool,
+    ) -> PyResult<Py<PyTuple>> {
+        let data = Arc::clone(&self.inner);
+        let (df_map, window_results, dyn_docs, dyn_rel, fact_overflow) = py.detach(move || {
+            let mut df_map: HashMap<String, u32> = HashMap::with_capacity(all_terms.len());
+            if total_docs == 0 || windows.iter().all(|(k, _, _)| *k == 0) {
+                return (
+                    df_map,
+                    vec![Vec::<(String, bool)>::new(); windows.len()],
+                    Vec::<u32>::new(),
+                    HashMap::<u32, f64>::new(),
+                    false,
+                );
+            }
+
+            let dmask_vec: Option<Vec<bool>> = domain_ids.map(|ids| {
+                let mut m = vec![false; data.domain_names.len()];
+                for id in ids {
+                    if (id as usize) < m.len() {
+                        m[id as usize] = true;
+                    }
+                }
+                m
+            });
+            let dmask_opt = dmask_vec.as_deref();
+
+            // 1. Accumulate postings in exact `all_terms` order for identical IEEE-754 addition.
+            let long_map: HashMap<String, Vec<(u32, u8)>> = long_term_postings.into_iter().collect();
+            let short_set: std::collections::HashSet<&str> =
+                short_terms.iter().map(|s| s.as_str()).collect();
+
+            let mut scores = vec![0.0f64; data.max_doc];
+            let mut touched_flag = vec![0u8; data.max_doc];
+            let mut touched_docs: Vec<u32> = Vec::with_capacity(4096);
+            let mut term_weights: Vec<(u32, u32)> = Vec::with_capacity(1024);
+
+            for term in &all_terms {
+                if term.is_empty() {
+                    continue;
+                }
+                term_weights.clear();
+                if short_set.contains(term.as_str()) {
+                    if let Some(&(off, len)) = data.gram_ranges.get(term) {
+                        let slice = &data.postings_data[off as usize..(off + len) as usize];
+                        let mut doc = 0u32;
+                        for &val in slice {
+                            doc = doc.wrapping_add(val >> 4);
+                            let idx = doc as usize;
+                            let mask = (val & 0x0F) as usize;
+                            if mask > 0
+                                && idx < data.max_doc
+                                && data.present[idx] != 0
+                                && data.in_scope(idx, dmask_opt, cluster_id)
+                            {
+                                let w = FIELD_WEIGHTS[mask];
+                                if w > 0 {
+                                    term_weights.push((doc, w));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(postings) = long_map.get(term) {
+                    for &(doc, mask) in postings {
+                        let idx = doc as usize;
+                        let m = (mask & 0x0F) as usize;
+                        if m > 0
+                            && idx < data.max_doc
+                            && data.present[idx] != 0
+                            && data.in_scope(idx, dmask_opt, cluster_id)
+                        {
+                            let w = FIELD_WEIGHTS[m];
+                            if w > 0 {
+                                term_weights.push((doc, w));
+                            }
+                        }
+                    }
+                }
+
+                // Deduplicate/fold consecutive same-doc entries if any (postings are ordered by doc).
+                let mut df = 0u32;
+                let mut folded_idx = 0usize;
+                for i in 0..term_weights.len() {
+                    let (d, w) = term_weights[i];
+                    if folded_idx > 0 && term_weights[folded_idx - 1].0 == d {
+                        term_weights[folded_idx - 1].1 += w;
+                    } else {
+                        term_weights[folded_idx] = (d, w);
+                        folded_idx += 1;
+                        df += 1;
+                    }
+                }
+                term_weights.truncate(folded_idx);
+                df_map.insert(term.clone(), df);
+
+                let factor = idf_weight(df, total_docs);
+                if factor <= 0.0 {
+                    continue;
+                }
+                for &(d, w) in &term_weights {
+                    let idx = d as usize;
+                    if touched_flag[idx] == 0 {
+                        touched_flag[idx] = 1;
+                        touched_docs.push(d);
+                    }
+                    scores[idx] += factor * (w as f64);
+                }
+            }
+
+            // 2. Per-type relevance bonus (constant per memory_type)
+            let mut type_weights = vec![0.0f64; data.type_names.len()];
+            let mut any_type_weight = false;
+            for (tid, tname) in data.type_names.iter().enumerate() {
+                if tname.is_empty() {
+                    continue;
+                }
+                let mut tw = 0.0f64;
+                for term in &all_terms {
+                    if term.is_empty() {
+                        continue;
+                    }
+                    if tname.contains(term.as_str()) {
+                        let df = df_map.get(term).copied().unwrap_or(0);
+                        tw += idf_weight(df, total_docs);
+                    }
+                }
+                type_weights[tid] = tw;
+                if tw > 0.0 {
+                    any_type_weight = true;
+                }
+            }
+
+            // 3. Collect in-scope dynamic docs (those carrying valid_from/valid_to/review_after/supersession_bases)
+            let mut dyn_docs = Vec::new();
+            let mut dyn_rel = HashMap::new();
+            for &d in &data.dynamic_docs {
+                let idx = d as usize;
+                if data.present[idx] != 0 && data.in_scope(idx, dmask_opt, cluster_id) {
+                    dyn_docs.push(d);
+                    let r = scores[idx] + type_weights[data.type_id[idx] as usize];
+                    if r > 0.0 || all_terms.is_empty() {
+                        dyn_rel.insert(d, round4(r));
+                    }
+                }
+            }
+
+            // 4. Resolve entity identity hints if fact_entity_mode
+            let fact_type_id = data.type_lookup.get("fact").copied();
+            let entity_page_id = fact_entity_page
+                .as_deref()
+                .and_then(|s| data.source_page_lookup.get(s).copied())
+                .unwrap_or(0);
+            let entity_subject_id = fact_entity_id
+                .as_deref()
+                .and_then(|s| data.subject_lookup.get(s).copied())
+                .unwrap_or(0);
+
+            // Prepare allowed_type masks per window
+            let win_type_masks: Vec<Option<Vec<bool>>> = windows
+                .iter()
+                .map(|(_, _, allowed)| {
+                    allowed.as_ref().map(|names| {
+                        let mut m = vec![false; data.type_names.len()];
+                        for name in names {
+                            if let Some(&tid) = data.type_lookup.get(&name.to_ascii_lowercase()) {
+                                m[tid as usize] = true;
+                            }
+                        }
+                        m
+                    })
+                })
+                .collect();
+
+            let full_scan_needed = all_terms.is_empty() || any_type_weight;
+            let mut heaps: Vec<BinaryHeap<RankedHeapItem<'_>>> = windows
+                .iter()
+                .map(|(k, _, _)| BinaryHeap::with_capacity((*k).min(1024) + 1))
+                .collect();
+            let mut unconfirmed_lists: Vec<Vec<RankedHeapItem<'_>>> = if fact_entity_mode {
+                (0..windows.len()).map(|_| Vec::new()).collect()
+            } else {
+                Vec::new()
+            };
+            let mut fact_overflow = false;
+            const FACT_UNCONFIRMED_CAP: usize = 2000;
+
+            let mut visit_all = |doc: usize| {
+                if (data.flags[doc] & FLAG_NEEDS_PYTHON_EVAL) != 0 {
+                    return;
+                }
+                let tid = data.type_id[doc] as usize;
+                let total_rel = round4(scores[doc] + type_weights[tid]);
+                if total_rel <= 0.0 && !all_terms.is_empty() {
+                    return;
+                }
+                let (mem_score, hidden) = data.current_score_and_hidden(doc, now_us, purpose_boost);
+                let mem_id = data.memory_ids[doc].as_str();
+                let u_rank = data.updated_rank[doc];
+                let needs_text_check = fact_entity_mode
+                    && data.entity_fact_status(
+                        doc,
+                        fact_type_id,
+                        entity_page_id,
+                        entity_subject_id,
+                    ) != 0;
+
+                for (w_idx, &(win_k, include_history, _)) in windows.iter().enumerate() {
+                    if win_k == 0 || (!include_history && hidden) {
+                        continue;
+                    }
+                    if let Some(ref tmask) = win_type_masks[w_idx] {
+                        if !tmask[tid] {
+                            continue;
+                        }
+                    }
+                    let item = RankedHeapItem {
+                        item: HeapItem {
+                            total_rel,
+                            mem_score,
+                            updated_rank: u_rank,
+                            doc: doc as u32,
+                        },
+                        memory_id: mem_id,
+                    };
+                    if needs_text_check {
+                        unconfirmed_lists[w_idx].push(item);
+                    } else {
+                        let heap = &mut heaps[w_idx];
+                        if heap.len() < win_k {
+                            heap.push(item);
+                        } else if let Some(worst) = heap.peek() {
+                            if item < *worst {
+                                heap.pop();
+                                heap.push(item);
+                            }
+                        }
+                    }
+                }
+            };
+
+            if full_scan_needed {
+                for doc in 0..data.max_doc {
+                    if data.present[doc] != 0 && data.in_scope(doc, dmask_opt, cluster_id) {
+                        visit_all(doc);
+                    }
+                }
+            } else {
+                for &d in &touched_docs {
+                    visit_all(d as usize);
+                }
+            }
+
+            let mut window_results = Vec::with_capacity(windows.len());
+            for (w_idx, heap) in heaps.into_iter().enumerate() {
+                let win_k = windows[w_idx].0;
+                let mut combined: Vec<(RankedHeapItem<'_>, bool)> = Vec::new();
+                if fact_entity_mode {
+                    let heap_full = heap.len() >= win_k && win_k > 0;
+                    let mut surviving = Vec::new();
+                    if let Some(worst) = heap.peek() {
+                        for item in unconfirmed_lists[w_idx].drain(..) {
+                            if !heap_full || item < *worst {
+                                surviving.push(item);
+                            }
+                        }
+                    } else {
+                        surviving = std::mem::take(&mut unconfirmed_lists[w_idx]);
+                    }
+                    if surviving.len() > FACT_UNCONFIRMED_CAP {
+                        fact_overflow = true;
+                        window_results.push(Vec::new());
+                        continue;
+                    }
+                    for item in heap.into_vec() {
+                        combined.push((item, false));
+                    }
+                    for item in surviving {
+                        combined.push((item, true));
+                    }
+                } else {
+                    for item in heap.into_vec() {
+                        combined.push((item, false));
+                    }
+                }
+                combined.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                let mut out = Vec::with_capacity(combined.len());
+                for (entry, needs_check) in combined {
+                    out.push((entry.memory_id.to_string(), needs_check));
+                }
+                window_results.push(out);
+            }
+
+            (df_map, window_results, dyn_docs, dyn_rel, fact_overflow)
+        });
+
+        let obj = PyTuple::new(
+            py,
+            &[
+                df_map.into_pyobject(py)?.into_any(),
+                total_docs.into_pyobject(py)?.into_any(),
+                window_results.into_pyobject(py)?.into_any(),
+                dyn_docs.into_pyobject(py)?.into_any(),
+                dyn_rel.into_pyobject(py)?.into_any(),
+                fact_overflow.into_pyobject(py)?.to_owned().into_any(),
+            ],
+        )?;
+        Ok(obj.unbind())
+    }
+}

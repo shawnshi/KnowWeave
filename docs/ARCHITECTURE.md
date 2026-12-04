@@ -300,13 +300,15 @@ CJK 分词仅使用 `rjieba`（统一入口 `vector_lake/tokenizer.py`）。无�
 
 #### 原生性能加速 (Rust Native Acceleration)
 
-可选原生核心 `vector_lake_core` 当前源版本为 **0.2.8**，位于 `crates/vector_lake_core`，采用 `cp38-abi3`（由 `vector_lake/native_core.py` 在导入前核验版本兼容性）。各调用路径是否有回退由自身契约决定，安装成功不等于正在运行的宿主已经加载新版本。
+可选原生核心 `vector_lake_core` 当前源版本为 **0.2.9**，位于 `crates/vector_lake_core`，采用 `cp38-abi3`（由 `vector_lake/native_core.py` 在导入前核验版本兼容性）。各调用路径是否有回退由自身契约决定，安装成功不等于正在运行的宿主已经加载新版本。
 
 |模块|调用路径|当前职责|
 |-|-|-|
 |`fast_gram_index`|`vector_lake/memory_gram_index.py`|紧凑 delta postings 解包、脏文档排除与权重累计|
+|`memory_engine`|`vector_lake/memory_ram_engine.py`|有界常驻 RAM 记忆索引（CSR postings + Rayon 并行加载 + 列式元数据 + Top-K 堆裁切）|
+|`name_matcher`|`vector_lake/page_index_projection.py`|UTF-8 字节级 Aho-Corasick 实体名多模式匹配（缺核心时回退字面 `str.find`）|
 |`fast_markdown`|`vector_lake/wiki_utils.py`、`vector_lake/claim_extractor.py`|Frontmatter 分割、章节列表项计数与块提取|
-|`graph_fusion`|`vector_lake/tool_search.py`|PPR 图扩散；`PprIndex` 按图代际缓存，`prepared_personalized_pagerank` 复用整数 ID 图；旧核心可回退至原入口|
+|`graph_fusion`|`vector_lake/tool_search.py`|PPR 图扩散；`PprIndex` 按图代际与 8 槽有界 LRU 缓存，`prepared_personalized_pagerank` 复用整数 ID 图；旧核心可回退至原入口|
 |`graph_topology`|`vector_lake/indexer.py`|稀疏共现图的加权边计算|
 |`text_similarity`|`vector_lake/tool_lint.py`|名称相似度计算|
 |`local_bm25`|`vector_lake/tool_search.py`|同池 BM25 重排；缺少核心时保留上游顺序并告警，不另启 Python 重排器|
@@ -402,8 +404,9 @@ FTS5 更新使用 `fts_rowid` 定位并核对键，避免按页面键扫描虚�
 |`vector_lake/tool_memory.py`|运行态记忆的物理写回（Wiki-as-Database）|
 |`vector_lake/governance_metrics.py`|治理债务指标与合并候选枚举|
 |`vector_lake/governance_service.py`|canonical 治理服务面（队列、变更集与投影的组合入口）|
-|`vector_lake/page_index_projection.py`|`index.json` → SQLite 投影（节点 / 边 / 状态戳）与邻接读取|
+|`vector_lake/page_index_projection.py`|`index.json` → SQLite 投影（节点 / 边 / 状态戳）、邻接读取与有界 `NameMatcherIndex` 缓存|
 |`vector_lake/memory_gram_index.py`|运行态记忆的精确 n-gram 倒排索引：分批重建、快照指纹与就绪判定|
+|`vector_lake/memory_ram_engine.py`|有界常驻 RAM 记忆检索引擎（`MemoryRamIndex`）、SQLite/gram/purpose 指纹失效与长词 LRU 缓存|
 |`vector_lake/link_resolution.py`|链接解析的唯一实现（文件名 / 唯一标题 / 唯一别名 → core 名），lint 与索引器共用；core 名回退同样认声明名（title/alias），但**本名优先**——别名不能夺走某页自己的名字|
 |`vector_lake/stub_creator.py`|破损链接 stub 的创建规则与既存页面覆盖判定|
 

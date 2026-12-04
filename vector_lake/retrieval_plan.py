@@ -140,3 +140,17 @@ class PlannedCatalog:
 
     def adjacency(self):
         return self.catalog.adjacency()
+
+    def match_name_entries(self, query: str, edition=None):
+        inner = getattr(self.catalog, 'match_name_entries', None)
+        if not callable(inner):
+            rows = self.catalog.iter_name_fields()
+            try:
+                return [(key, node) for key, node in rows if self.plan.accepts(node)]
+            finally:
+                rows.close()
+        candidates = inner(query, edition=edition)
+        if not self.plan.event_query or not candidates:
+            return candidates
+        full_nodes = self.catalog.nodes_by_key([key for key, _ in candidates])
+        return [(key, node) for key, node in candidates if key in full_nodes and self.plan.accepts(full_nodes[key])]
