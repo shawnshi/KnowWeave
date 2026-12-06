@@ -84,9 +84,30 @@ class SourceBindingAdmissionHost:
         return target
 
     @staticmethod
-    def _source(conn, context, target, budget):
-        source = evidence._eligible_source_record(conn, target.node_key, target.domain,
-                                                   target.cluster, budget)
+    def _source(conn, context, target, budget, *, allow_archived: bool = False):
+        try:
+            source = evidence._eligible_source_record(conn, target.node_key, target.domain,
+                                                       target.cluster, budget)
+        except evidence.EvidenceRefused as exc:
+            if not allow_archived:
+                raise
+            rows = conn.execute(
+                "SELECT data_json FROM entities WHERE f_page_key = ? LIMIT 3",
+                (target.node_key,),
+            ).fetchall()
+            if len(rows) != 1:
+                raise exc
+            source = json.loads(rows[0][0])
+            if (
+                str(source.get("type") or "").lower() != "source"
+                or str(source.get("domain") or "") != target.domain
+                or (
+                    target.cluster is not None
+                    and source.get("topic_cluster", source.get("cluster")) != target.cluster
+                )
+                or str(source.get("status") or "").lower() != "archived"
+            ):
+                raise exc
         if source.get('source_hash') is not None or source.get('source_frontmatter') is not None:
             raise evidence.EvidenceRefused('existing_legacy_binding_not_admissible')
         refs = source.get('sources')
@@ -171,6 +192,13 @@ class SourceBindingAdmissionHost:
                 context.checkpoint()
                 yield conn
                 context.checkpoint()
+                after = os.fstat(fd)
+                if (before.st_dev, before.st_ino, 1) != (after.st_dev, after.st_ino, after.st_nlink):
+                    raise evidence.EvidenceRefused('canonical_identity_changed')
+                for auxiliary, device, inode in auxiliaries:
+                    current = os.fstat(auxiliary)
+                    if (device, inode, 1) != (current.st_dev, current.st_ino, current.st_nlink):
+                        raise evidence.EvidenceRefused('canonical_auxiliary_identity_changed')
                 conn.commit()
             except BaseException as exc:
                 primary = exc
@@ -178,13 +206,6 @@ class SourceBindingAdmissionHost:
             finally:
                 evidence._cleanup_resources((('progress_handler_reset', lambda: conn.set_progress_handler(None, 0)),
                     ('rollback', lambda: conn.rollback()), ('connection_close', lambda: conn.close())), primary, errors)
-            after = os.fstat(fd)
-            if (before.st_dev, before.st_ino, 1) != (after.st_dev, after.st_ino, after.st_nlink):
-                raise evidence.EvidenceRefused('canonical_identity_changed')
-            for auxiliary, device, inode in auxiliaries:
-                current = os.fstat(auxiliary)
-                if (device, inode, 1) != (current.st_dev, current.st_ino, current.st_nlink):
-                    raise evidence.EvidenceRefused('canonical_auxiliary_identity_changed')
 
     @staticmethod
     def _recovery(context, job_id, operation, before, errors):
@@ -238,46 +259,56 @@ class SourceBindingAdmissionHost:
         context = self._reader._context(None, errors)
         budget = evidence._Budget(context)
         recovery = None
-        with self._transaction(context, errors) as conn:
-            source, parts, relative = self._source(conn, context, target, budget)
-            fingerprint = records.record_fingerprint(source)
-            if fingerprint != prepared.source_record_sha256:
-                raise evidence.EvidenceRefused('canonical_source_version_changed')
-            raw = self._raw(context, parts, target, budget)
-            job_id = records.receipt_job_id(target.node_key, target.domain, fingerprint)
-            existing = records.read_receipt(conn, target.node_key, target.domain, source, budget)
-            if existing is not None:
-                if existing['raw_reference'] != relative or existing['raw_sha256'] != target.raw_sha256:
-                    raise evidence.EvidenceRefused('immutable_admission_conflict')
-                result = existing
-                status = 'already_admitted'
-            else:
-                # Re-read, do not mistake a pinned READ-sharing descriptor for exclusion.
-                self._raw(context, parts, target, budget)
-                recovery, recovery_sha = self._recovery(context, job_id, 'admit', None, errors)
-                now = _now()
-                stamp = now.isoformat()
-                request = {'schema_version': 1, 'kind': records.KIND, 'node_key': target.node_key,
-                           'domain': target.domain, 'source_record_sha256': fingerprint,
-                           'raw_reference': relative, 'raw_sha256': target.raw_sha256,
-                           'owner_scope_sha256': self._owner_scope_sha256}
-                token = secrets.token_hex(32)
-                conn.execute('INSERT INTO jobs (job_id,task_type,payload,status,retries,error_msg,created_at,'
-                    'updated_at,available_at,lease_until,lease_owner,lease_token,lease_generation) '
-                    'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (job_id, records.KIND,
-                    records.canonical_bytes(request).decode(), 'running', 0, '', stamp, stamp, stamp,
-                    (now + timedelta(seconds=15)).isoformat(), 'source-binding-admission-controller', token, 1))
-                completed = _now().isoformat()
-                result = dict(request, receipt_job_id=job_id, admitted_at=completed, raw_size=len(raw),
-                              binding_scope=records.BINDING_SCOPE, recovery_sha256=recovery_sha)
-                changed = conn.execute("UPDATE jobs SET status='completed',result_json=?,completed_at=?,updated_at=?,"
-                    'lease_until=NULL,lease_owner=NULL,lease_token=NULL WHERE job_id=? AND task_type=? '
-                    "AND status='running' AND lease_token=? AND lease_generation=1 AND lease_until>?",
-                    (records.canonical_bytes(result).decode(), completed, completed,
-                     job_id, records.KIND, token, completed)).rowcount
-                if changed != 1:
-                    raise evidence.EvidenceRefused('admission_lease_lost')
-                status = 'admitted'
+        committed = False
+        try:
+            with self._transaction(context, errors) as conn:
+                source, parts, relative = self._source(conn, context, target, budget)
+                fingerprint = records.record_fingerprint(source)
+                if fingerprint != prepared.source_record_sha256:
+                    raise evidence.EvidenceRefused('canonical_source_version_changed')
+                raw = self._raw(context, parts, target, budget)
+                job_id = records.receipt_job_id(target.node_key, target.domain, fingerprint)
+                existing = records.read_receipt(conn, target.node_key, target.domain, source, budget)
+                if existing is not None:
+                    if existing['raw_reference'] != relative or existing['raw_sha256'] != target.raw_sha256:
+                        raise evidence.EvidenceRefused('immutable_admission_conflict')
+                    result = existing
+                    status = 'already_admitted'
+                else:
+                    # Re-read, do not mistake a pinned READ-sharing descriptor for exclusion.
+                    self._raw(context, parts, target, budget)
+                    recovery, recovery_sha = self._recovery(context, job_id, 'admit', None, errors)
+                    now = _now()
+                    stamp = now.isoformat()
+                    request = {'schema_version': 1, 'kind': records.KIND, 'node_key': target.node_key,
+                               'domain': target.domain, 'source_record_sha256': fingerprint,
+                               'raw_reference': relative, 'raw_sha256': target.raw_sha256,
+                               'owner_scope_sha256': self._owner_scope_sha256}
+                    token = secrets.token_hex(32)
+                    conn.execute('INSERT INTO jobs (job_id,task_type,payload,status,retries,error_msg,created_at,'
+                        'updated_at,available_at,lease_until,lease_owner,lease_token,lease_generation) '
+                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (job_id, records.KIND,
+                        records.canonical_bytes(request).decode(), 'running', 0, '', stamp, stamp, stamp,
+                        (now + timedelta(seconds=15)).isoformat(), 'source-binding-admission-controller', token, 1))
+                    completed = _now().isoformat()
+                    result = dict(request, receipt_job_id=job_id, admitted_at=completed, raw_size=len(raw),
+                                  binding_scope=records.BINDING_SCOPE, recovery_sha256=recovery_sha)
+                    changed = conn.execute("UPDATE jobs SET status='completed',result_json=?,completed_at=?,updated_at=?,"
+                        'lease_until=NULL,lease_owner=NULL,lease_token=NULL WHERE job_id=? AND task_type=? '
+                        "AND status='running' AND lease_token=? AND lease_generation=1 AND lease_until>?",
+                        (records.canonical_bytes(result).decode(), completed, completed,
+                         job_id, records.KIND, token, completed)).rowcount
+                    if changed != 1:
+                        raise evidence.EvidenceRefused('admission_lease_lost')
+                    status = 'admitted'
+            committed = True
+        except BaseException:
+            if recovery and not committed:
+                try:
+                    os.unlink(recovery)
+                except OSError:
+                    pass
+            raise
         if errors:
             raise evidence._ResourceCleanupError(errors)
         return {'status': status, 'receipt': result, 'recovery_file': recovery,
@@ -295,24 +326,35 @@ class SourceBindingAdmissionHost:
         errors = []
         context = self._reader._context(None, errors)
         budget = evidence._Budget(context)
-        with self._transaction(context, errors) as conn:
-            source, _, _ = self._source(conn, context, target, budget)
-            if records.record_fingerprint(source) != prepared.source_record_sha256:
-                raise evidence.EvidenceRefused('canonical_source_version_changed')
-            receipt = records.read_receipt(conn, target.node_key, target.domain, source, budget)
-            if receipt is None or hashlib.sha256(records.canonical_bytes(receipt)).hexdigest() != expected_receipt_sha256:
-                raise evidence.EvidenceRefused('admission_receipt_cas_changed')
-            job_id = receipt['receipt_job_id']
-            cursor = conn.execute('SELECT job_id,task_type,status,error_msg,updated_at,result_json '
-                                  'FROM jobs WHERE job_id=?', (job_id,))
-            row = cursor.fetchone()
-            before = dict(zip((c[0] for c in cursor.description), row, strict=True))
-            recovery, _ = self._recovery(context, job_id, 'revoke', before, errors)
-            changed = conn.execute("UPDATE jobs SET status='cancelled',error_msg='source_binding_revoked',updated_at=? "
-                "WHERE job_id=? AND task_type=? AND status='completed' AND result_json=?",
-                (_now().isoformat(), job_id, records.KIND, before['result_json'])).rowcount
-            if changed != 1:
-                raise evidence.EvidenceRefused('admission_receipt_cas_changed')
+        recovery = None
+        committed = False
+        try:
+            with self._transaction(context, errors) as conn:
+                source, _, _ = self._source(conn, context, target, budget, allow_archived=True)
+                if records.record_fingerprint(source) != prepared.source_record_sha256:
+                    raise evidence.EvidenceRefused('canonical_source_version_changed')
+                receipt = records.read_receipt(conn, target.node_key, target.domain, source, budget)
+                if receipt is None or hashlib.sha256(records.canonical_bytes(receipt)).hexdigest() != expected_receipt_sha256:
+                    raise evidence.EvidenceRefused('admission_receipt_cas_changed')
+                job_id = receipt['receipt_job_id']
+                cursor = conn.execute('SELECT job_id,task_type,status,error_msg,updated_at,result_json '
+                                      'FROM jobs WHERE job_id=?', (job_id,))
+                row = cursor.fetchone()
+                before = dict(zip((c[0] for c in cursor.description), row, strict=True))
+                recovery, _ = self._recovery(context, job_id, 'revoke', before, errors)
+                changed = conn.execute("UPDATE jobs SET status='cancelled',error_msg='source_binding_revoked',updated_at=? "
+                    "WHERE job_id=? AND task_type=? AND status='completed' AND result_json=?",
+                    (_now().isoformat(), job_id, records.KIND, before['result_json'])).rowcount
+                if changed != 1:
+                    raise evidence.EvidenceRefused('admission_receipt_cas_changed')
+            committed = True
+        except BaseException:
+            if recovery and not committed:
+                try:
+                    os.unlink(recovery)
+                except OSError:
+                    pass
+            raise
         if errors:
             raise evidence._ResourceCleanupError(errors)
         return {'status': 'revoked', 'receipt_job_id': job_id, 'recovery_file': recovery,

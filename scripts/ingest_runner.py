@@ -389,7 +389,7 @@ def process_once(limit: int, shadow: bool, model_cmd: str, stats: dict, concurre
     if execution and not execution.ready() and not shadow:
         return batch
     limit = max(1, int(limit))
-    capacity = min(limit, max(1, int(concurrency)))
+    capacity = min(limit, min(16, max(1, int(concurrency))))
     publication_index = None
 
     def claim_slots(slots):
@@ -465,7 +465,7 @@ def main() -> int:
     parser.add_argument("--interval", type=int, default=60, help="maximum idle wait; ready backlog continues after a bounded yield")
     parser.add_argument("--concurrency", "-c", type=int,
                         default=int(os.environ.get("VECTOR_LAKE_RUNNER_CONCURRENCY", "1")),
-                        help="concurrent worker threads for model execution (default 1)")
+                        help="concurrent worker threads for model execution (default 1, clamped 1..16)")
     parser.add_argument("--shadow", action="store_true", default=True)
     parser.add_argument("--no-shadow", dest="shadow", action="store_false",
                         help="allow real writes through the configured model backend")

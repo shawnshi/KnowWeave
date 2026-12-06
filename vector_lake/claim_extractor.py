@@ -241,8 +241,8 @@ def _heading_to_text(line: str) -> str:
 
 def _clean_claim_text(text: str, limit: int | None = None) -> str:
     cleaned = _collapse_text(text)
-    # Strip inline sources completely to reduce RAG noise
-    cleaned = re.sub(r"\(Source[s]?:\s*(.*?)\)", "", cleaned, flags=re.IGNORECASE)
+    # Strip inline sources completely to reduce RAG noise (supports one nested pair of parentheses)
+    cleaned = re.sub(r"\(Source[s]?:\s*((?:[^()]|\([^()]*\))*)\)", "", cleaned, flags=re.IGNORECASE)
     # Strip typed links first: [predicate:: [[Target|Alias]]] -> Alias or [predicate:: [[Target]]] -> Target
     cleaned = re.sub(r"\[([^\[\]]+?)::\s*\[\[([^\]|]+)\|([^\]]+)\]\]\]", r"\3", cleaned)
     cleaned = re.sub(r"\[([^\[\]]+?)::\s*\[\[(.*?)\]\]\]", r"\2", cleaned)
@@ -273,15 +273,17 @@ def _iter_blocks(body: str) -> list[dict]:
     """
     rust_blocks = _rust_blocks(body)
     if rust_blocks is not None:
-        return [
-            {
-                "kind": kind,
-                "heading": heading,
-                "text": _clean_claim_text(raw_text),
-                "raw_text": raw_text,
-            }
-            for kind, heading, raw_text in rust_blocks
-        ]
+        blocks = []
+        for kind, heading, raw_text in rust_blocks:
+            text = _clean_claim_text(raw_text)
+            if text:
+                blocks.append({
+                    "kind": kind,
+                    "heading": heading,
+                    "text": text,
+                    "raw_text": raw_text,
+                })
+        return blocks
 
     import mistune
     markdown = mistune.create_markdown(renderer='ast')
@@ -539,15 +541,34 @@ def extract_page_objects(
             r"^\s*\[(\d{4}-\d{2}-\d{2}|\d{4}-[QH]\d|\d{4}-\d{2}|\d{4})\]",
             str(text or ""),
         )
-        return match.group(1) if match else None
+        if not match:
+            return None
+        token = match.group(1)
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", token):
+            try:
+                from datetime import date as _date
+                _date.fromisoformat(token)
+            except ValueError:
+                return None
+            return token
+        if re.fullmatch(r"\d{4}-\d{2}", token):
+            month = int(token[5:7])
+            return token if 1 <= month <= 12 else None
+        if re.fullmatch(r"\d{4}-Q\d", token):
+            return token if token[-1] in {"1", "2", "3", "4"} else None
+        if re.fullmatch(r"\d{4}-H\d", token):
+            return token if token[-1] in {"1", "2"} else None
+        return token
 
     def _parse_inline_sources(raw_text: str):
         found_sources = []
-        for match in re.finditer(r"\(Source[s]?:\s*(.*?)\)", raw_text, flags=re.IGNORECASE):
+        for match in re.finditer(r"\(Source[s]?:\s*((?:[^()]|\([^()]*\))*)\)", raw_text, flags=re.IGNORECASE):
             content = match.group(1)
             for m2 in re.finditer(r"\[\[(.*?)\]\]", content):
-                ref = normalize_sources([m2.group(1).split("|")[0]])[0]
-                found_sources.append(ref.removesuffix(".md"))
+                normalized_refs = normalize_sources([m2.group(1).split("|")[0]])
+                if not normalized_refs:
+                    continue
+                found_sources.append(normalized_refs[0].removesuffix(".md"))
         return found_sources
 
     subject_entity_ids = []
@@ -668,7 +689,12 @@ def extract_page_objects(
         return declared
 
     def make_claim(text, kind, scope, locator, raw_text, *, explicit_id=None, legacy_text=None) -> dict:
-        identity_text = f"{page_key}:summary:{text}" if scope == "page" else f"{page_key}:{text}"
+        if scope == "page":
+            identity_text = f"{page_key}:summary:{text}"
+        elif str(text).startswith("summary:"):
+            identity_text = f"{page_key}:block:{text}"
+        else:
+            identity_text = f"{page_key}:{text}"
         claim_id = explicit_id or _stable_id("claim", identity_text)
         legacy_text = text[:360] if legacy_text is None else legacy_text
         legacy_identity = f"{page_key}:summary:{legacy_text}" if scope == "page" else f"{page_key}:{legacy_text}"

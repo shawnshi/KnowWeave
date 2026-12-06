@@ -173,18 +173,46 @@ def _read_counts(conn) -> dict:
         "     SELECT 1 FROM claims c WHERE c.claim_id = e.claim_id)) AS timeline_orphans,"
         " (SELECT COUNT(*) FROM governance_queue) AS governance_items,"
         " (SELECT COUNT(*) FROM mutation_outbox WHERE status IN ('pending','processing','retrying'))"
-        " AS outbox_lag"
+        " AS outbox_lag,"
+        " (SELECT COUNT(*) FROM mutation_outbox WHERE status = 'failed') AS outbox_failed"
     ).fetchone()
-    return {key: int(row[key]) for key in row.keys()}
+    counts = {key: int(row[key]) for key in row.keys()}
+    try:
+        from vector_lake import page_index_projection, tool_timeline
+
+        tl_health = tool_timeline.timeline_projection_health()
+        counts["timeline_missing"] = int(tl_health.get("missing", 0))
+        counts["timeline_extra"] = int(tl_health.get("extra", 0))
+        counts["timeline_payload_mismatches"] = int(tl_health.get("payload_mismatches", 0))
+        counts["page_projection_stale"] = int(not page_index_projection.projection_is_current())
+    except Exception:
+        counts.setdefault("timeline_missing", 0)
+        counts.setdefault("timeline_extra", 0)
+        counts.setdefault("timeline_payload_mismatches", 0)
+        counts.setdefault("page_projection_stale", 0)
+    return counts
 
 
 def _page_projection_health() -> tuple[str, str]:
     from vector_lake import db_store
 
     counts = _counts(db_store.get_connection())
-    if counts["outbox_lag"]:
+    outbox_lag = int(counts.get("outbox_lag", 0))
+    outbox_failed = int(counts.get("outbox_failed", 0))
+    stale = int(counts.get("page_projection_stale", 0))
+    if outbox_lag:
         return DEGRADED, (
-            f"{counts['outbox_lag']} durable mutation(s) not yet materialised "
+            f"{outbox_lag} durable mutation(s) not yet materialised "
+            f"(index.json holds {counts['nodes']} node(s), {counts['edges']} edge(s))"
+        )
+    if outbox_failed or stale:
+        reasons = []
+        if outbox_failed:
+            reasons.append(f"{outbox_failed} failed outbox row(s)")
+        if stale:
+            reasons.append("SQLite projection behind index.json")
+        return DEGRADED, (
+            f"{', '.join(reasons)} "
             f"(index.json holds {counts['nodes']} node(s), {counts['edges']} edge(s))"
         )
     return HEALTHY, f"index.json current: {counts['nodes']} node(s), {counts['edges']} edge(s)"
@@ -255,9 +283,17 @@ def _timeline_health() -> tuple[str, str]:
     from vector_lake import db_store
 
     counts = _counts(db_store.get_connection())
-    if counts["timeline_orphans"]:
+    orphans = int(counts.get("timeline_orphans", 0))
+    missing = int(counts.get("timeline_missing", 0))
+    mismatches = int(counts.get("timeline_payload_mismatches", 0))
+    if orphans:
         return DEGRADED, (
-            f"{counts['timeline_orphans']} timeline event(s) name a claim that no longer exists "
+            f"{orphans} timeline event(s) name a claim that no longer exists "
+            f"(of {counts['timeline_events']} event(s))"
+        )
+    if missing or mismatches:
+        return DEGRADED, (
+            f"{missing} missing and {mismatches} payload-drifted timeline event(s) "
             f"(of {counts['timeline_events']} event(s))"
         )
     return HEALTHY, f"{counts['timeline_events']} event(s) over {counts['claims']} claim(s)"
@@ -266,7 +302,7 @@ def _timeline_health() -> tuple[str, str]:
 def _timeline_repair() -> str:
     from vector_lake import tool_timeline
 
-    return tool_timeline.rebuild_timeline_events_from_claims(dry_run=False)
+    return tool_timeline.repair_timeline_projection(dry_run=False)
 
 
 def _governance_health() -> tuple[str, str]:
@@ -288,20 +324,20 @@ PILOTS: tuple[Projection, ...] = (
         degrades="search_vector_lake[memory] and assemble_context (1 240 ms instead of 782 ms)",
     ),
     Projection(
-        name="vectors",
-        authority="page_index_nodes",
-        cost="bounded per sweep (the catch-up embedding budget, default 120 s)",
-        health=_vector_health,
-        repair=_vector_repair,
-        degrades="the vector half of hybrid retrieval for the pages that are missing one",
-    ),
-    Projection(
         name="page_projection",
         authority="SQLite canonical state (page_index_nodes / mutation_outbox)",
         cost="one 200-row drain per reconcile (seconds); a full rebuild is `cli.py projection-rebuild`",
         health=_page_projection_health,
         repair=_page_projection_repair,
         degrades="readers fall back to the raw index.json for anything the outbox has not materialised",
+    ),
+    Projection(
+        name="vectors",
+        authority="page_index_nodes",
+        cost="bounded per sweep (the catch-up embedding budget, default 120 s)",
+        health=_vector_health,
+        repair=_vector_repair,
+        degrades="the vector half of hybrid retrieval for the pages that are missing one",
     ),
     Projection(
         name="fts_index",
@@ -394,7 +430,12 @@ def reconcile(only: str | None = None, dry_run: bool = False) -> dict[str, dict]
     for projection in registry():
         if only and projection.name != only:
             continue
-        state, detail = projection.health()
+        try:
+            state, detail = projection.health()
+        except Exception as exc:  # noqa: BLE001 - one broken probe must not stop sibling projections
+            state, detail = DEGRADED, f"probe failed: {type(exc).__name__}: {exc}"
+            results[projection.name] = {"action": "failed", "state": state, "detail": detail, "error": detail}
+            continue
         if state == HEALTHY:
             results[projection.name] = {"action": "none", "state": state, "detail": detail}
             continue

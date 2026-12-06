@@ -33,7 +33,7 @@
 ### 1\. 环境与部署路径
 
 * Python **≥ 3.11**（`fastmcp>=4.2.0` 要求）；目标系统为 Windows 11+、macOS 26+，以及符合内核要求的指定 Linux 发行版。目标与实际验收范围见 [平台说明](docs/PLATFORM_SUPPORT.md)，不能把 CI 配置当成已实测支持。
-* **基础部署**可不安装可选 `vector_lake_core`；相关能力会按各自契约降级或提示不可用；加载路径由 `vector_lake/native_core.py` 执行 ABI 版本门禁（当前期望 `0.2.8`），版本不匹配时自动回落纯 Python 并告警。本地从源码更新构建通过 `scripts/install_core.py` 写入版本化不可变槽位，支持 `--offline` 离线构建，并在 `--no-build` 模式下默认拦阻陈旧构建产物（须显式传 `--allow-stale` 才放行）。其他依赖如 rjieba 仍含原生二进制，这不是“禁用所有 Rust/C 扩展”。
+* **基础部署**可不安装可选 `vector_lake_core`；相关能力会按各自契约降级或提示不可用；加载路径由 `vector_lake/native_core.py` 执行 ABI 版本门禁（当前期望 `0.2.10`），版本不匹配时自动回落纯 Python 并告警。本地从源码更新构建通过 `scripts/install_core.py` 写入版本化不可变槽位，支持 `--offline` 离线构建，并在 `--no-build` 模式下默认拦阻陈旧构建产物（须显式传 `--allow-stale` 才放行）。其他依赖如 rjieba 仍含原生二进制，这不是“禁用所有 Rust/C 扩展”。
 * **预编译核心部署**仅在已取得可信、匹配 checkout / 平台的包时使用 [免编译安装](docs/NATIVE_WHEELS.md)。当前没有公开 Release/PyPI 核心下载渠道；CI 构建包只在任务临时目录，不可据此下载。普通部署不安装 Rust/Cargo/maturin，缺包不自动源码编译。
 * **完整摄取**另需选择并安装 Pi / Gemini / Codex / AGY CLI，在运行它的同一用户身份下完成认证。安装 Python SDK、配置 embedding Key 或通过 `--check`，都不能证明文本模型已经可用。
 
@@ -160,6 +160,7 @@ flowchart LR
 |`MEMORY/wiki/.meta/retrieval_chunks.sqlite3`|可选分块检索侧车；须显式构建，普通查询不会创建或修复|
 |`MEMORY/wiki/*.md`|人可审阅的发布层；手工修改也须进入校验 mutation 路径|
 |`index.json` / `claim_topology.json`、FTS / 向量等|派生投影，不是另一套可直接修改的真相源|
+|`MEMORY/wiki/.meta/.cache/`|可丢弃本地加速快照（`timeline_ram_v1.bin`、`memory_ram_v1.bin`、`page_ram_v1.bin`、`raw_declared_v1.json`），带 FNV-1a 校验与指纹戳，失效或损坏自动重建，不作 canonical 真相源|
 |`brain/`、`scratch/`|仓库侧任务包、日志与验收制品，不是原始知识库|
 
 详见 [架构、受控类型、记忆与模块地图](docs/ARCHITECTURE.md)。文件优先不等于“Markdown 始终是唯一 canonical”；SQL 事务提交与文件/索引发布是不同完成边界。
@@ -173,7 +174,7 @@ flowchart LR
 |Markdown / JSON 投影|人可读知识与派生拓扑|由受控流程发布|
 |FTS5 / 图检索 / rjieba|全文、CJK 分词与图扩展|核心检索路径；rjieba 是原生绑定，不存在纯 Python jieba 回退|
 |Gemini embedding / sqlite-vec、可选 Tantivy|向量检索与搜索镜像|依赖凭据/配置/实际可用性，缺失不能冒充健康|
-|Rust `vector_lake_core`|图、解析、重排等可选加速|可选；不同入口的降级契约不同|
+|Rust `vector_lake_core`|`0.2.10` 可选加速（`NameMatcherIndex`、PPR、`MemoryRamIndex`、`PageRamIndex`、`TimelineRamIndex`、二进制快照与 `fast_evidence_excerpt` 等）|可选；不同入口的降级契约不同|
 |Pi / Gemini / Codex / AGY CLI|宿主侧文本模型调用|自动文本摄取需选其一，认证和权限独立于 embedding|
 
 **MCP** 提供 Agent 工具，不替代后台消费；**Watchdog** 消费 outbox、监听和维护，并默认看护真实写页的 Runner；**Runner** 领取作业、调用模型并提交校验结果。只读检索可不启动守护，发生写入后需要消费 outbox。常驻与手工 Runner 不应对同一个 MEMORY 根并跑。
@@ -192,7 +193,7 @@ flowchart LR
 - 明确的会议年份参与候选资格与有界扩召回；创建、摄入或核验时间不冒充事件时间。无法核验年份的材料会标注缺口，不承诺已经识别事件身份。
 - 分块融合 `use_chunks` 默认关闭；普通查询不自动构建侧车或调用外部 embedding。构建、索引维护与外部 embedding 分别授权。
 - `auto`/`ram` 无法取得 RAM 候选时回退精确 SQL；只有显式 `two_stage` 使用二值近似预筛。
-- 当可选原生核心 `vector_lake_core`（`0.2.9+`）激活时，页面实体名匹配启用 Rust `NameMatcherIndex`（Aho-Corasick 自动机，缺核心时回退至缓存索引上的字面 `str.find`）、PPR 索引使用按图代际隔离的 8 槽有界 LRU 缓存；运行态记忆检索可启用有界常驻 RAM 引擎（`vector_lake/memory_ram_engine.py`，受 `VECTOR_LAKE_MEMORY_RAM_MAX_BYTES` 限制，默认 `160 MiB`，`0` 关闭），基于 SQLite `data_version`/`total_changes`/`schema_version` 与 gram/purpose 状态指纹失效，并在未提交写事务内自动绕过，与原版排序器保持同解并在受限或降级时无缝回退 SQLite/扫描路径。
+- 当可选原生核心 `vector_lake_core`（`0.2.10+`）激活时，页面实体名匹配启用 Rust `NameMatcherIndex`（Aho-Corasick 自动机，缺核心时回退至缓存索引上的字面 `str.find`）、PPR 索引通过 `page_index_projection.adjacency_readonly()` 冻结视图维持代际隔离的 8 槽有界 LRU 缓存身份，`nodes_by_key` / `filter_fields` 启用 2048 槽只读 LRU；词法召回优先由常驻 `PageRamIndex`（`vector_lake/page_ram_engine.py`，支持 `unicode61`/可选 Porter1 BM25 合取与稀有半数析取 rescue、`page_index_nodes` 域/聚类/历史过滤与 `.cache/page_ram_v1.bin` 快照）在未提交写事务外且未启用 Tantivy 时加速应答，并保持 `"fts5"` 后端语义；运行态记忆检索启用有界常驻 RAM 引擎（`vector_lake/memory_ram_engine.py`，受 `VECTOR_LAKE_MEMORY_RAM_MAX_BYTES` 限制，默认 `160 MiB`，`0` 关闭），支持 `.cache/memory_ram_v1.bin` 二进制磁盘快照、4096 项 `payload_cache` 与双窗口 `_current_memory` 去重，基于 SQLite `data_version`/`total_changes`/`schema_version` 与 gram/purpose 状态指纹失效，并在未提交写事务内自动绕过，与原版排序器保持同解并在受限或降级时无缝回退 SQLite/扫描路径；上下文回读原件（`retrieval_runtime.read_source`）启用受 `(mtime_ns, st_size)` 验证的 256 项 / 16 MiB 有界 LRU（保留根目录包含与字节预算校验）与 Rust `fast_evidence_excerpt`。
 - 每次检索写一条审计账本（`search_ledger.jsonl`），其中 `entry_point` 区分 `search` 与 `context`（上下文组装会把页面检索嵌在更大的请求里，两者的耗时不可混为一谈），`ms` 是该阶段的耗时、`request_ms` 是整请求，`process` 记录 pid/进程 token/uptime，`cache_events` 记录本次请求造成的结构性工作（图重建、PPR 索引重建、目录解析、缓存命中）。`query_processing.name_candidates`、`query_processing.keyword_intent`、`query_processing.local_expansion` 是 `query_processing` 内的子计时，不与父计时再次相加，也不表示模型推理或传输耗时。没有这些维度时，"慢"与"刚重启"、"每次都重建"无法区分。
 - 完成状态区分 `complete`、`partial`、`failed`。可选阶段到期后保留已取得的词法证据；正文不可读时明确标注元数据摘要。请求预算是协作式限制，不是对原生、文件系统或传输的物理硬取消。
 - 默认保留 Decayed 页面并降权，排除 Deprecated/Archived；`include_history` 可显式纳入历史状态。域、专题和这些开关都不是认证 ACL。
@@ -211,7 +212,7 @@ flowchart LR
 
 日期保留日、月、季度、半年、年或未知精度；未知显示 `Unknown Date` 并置后，不借用入库/更新时间。粗日期按期间上界参与展示排序，但不会改写成该期间的最后一天；重叠期间的真实先后仍可能未知，同日 ID 平局次序也不是发生顺序证据。识别遗产粗日期前缀不重铸既有事件 ID。
 
-读取在同一快照内分别检查完整事件 ID 集与载荷；仅数量或 ID 一致不代表描述、日期、主体标题或出处未漂移。发现不一致时明确 DEGRADED 并回退 canonical claims，不自动修复。健康缓存绑定连接读取代次与完整输入摘要，不沿用未提交写入或旧磁盘证明；首次/写后强校验仍有扫描成本，暖查询命中不代表所有请求都提速。显式 `timeline-repair` 默认预览，应用前在写事务内重核读取时的指纹，输入变化就拒绝，不修改 canonical claims。
+读取在同一快照内分别检查完整事件 ID 集与载荷；仅数量或 ID 一致不代表描述、日期、主体标题或出处未漂移。发现不一致时明确 DEGRADED 并回退 canonical claims，不自动修复。健康缓存绑定连接读取代次与完整输入摘要，不沿用未提交写入或旧磁盘证明；激活 `vector_lake_core`（`0.2.10+`）时可启用 `TimelineRamIndex`、Rayon 并行 `fast_timeline_parity` 与经完整 SHA-256 指纹校验的 `.cache/timeline_ram_v1.bin` 快照直通应答（写后变化、损坏、`NULL` 描述/断言及函数注入均安全失效回退）。显式 `timeline-repair` 默认预览，应用前在写事务内重核读取时的指纹，输入变化就拒绝，不修改 canonical claims。
 
 ## Claim、证据与关系
 
@@ -517,7 +518,7 @@ python cli.py anchor-backfill --only 1,2,5,9-14 --apply
 * `projection-rebuild-index`：从 canonical 重建页面索引、FTS 和 claim topology，保留已有向量。
 * `embedding-backfill`：按 RPM/TPM 限额断点补齐向量；`wiki-restore` 从 canonical 恢复缺失的 Markdown。
 * `timeline-repair`：就地修复完整事件 ID 集与载荷漂移，保留已有 ID 和首次投影时间，不以入库日期代替事件日期；先预览，应用时重核完整输入指纹，拒绝过期计划。
-* `gram-index`：报告或重建精确 n-gram 倒排（Format 3）。基座 postings 文档编号采用独立的代理键映射表（`operational_memory_gram_docs`），将文档逻辑身份与物理表 `rowid` 彻底解耦，投影重建不再导致基座失效或指向错误记忆；脏队列挂在 `operational_memory` 上按内容变化触发，记账与大小写变更不误标脏；分批 staging 并在发布事务内原子清理临时表。检索链路采用 CTE 延迟连接并由 Rust 原生算子（`vector_lake_core`）单流水线融合处理，消除冗余解包；当 `vector_lake_core` 0.2.9+ 激活且基座干净时，可由 `vector_lake/memory_ram_engine.py` 提供的有界常驻 RAM 索引直接应答。脏基表不服务，检索退回精确扫描。`--if-due` 根据基表可用性、500 个脏文档阈值、脏基线年龄、搜索成本摊销及交互式搜索阈值判断到期。守护进程提供定时维护；手工命令本身不要求守护进程运行。以实际 `due=` 和 `Watchdog Status` 判断维护状态。
+* `gram-index`：报告或重建精确 n-gram 倒排（Format 3）。基座 postings 文档编号采用独立的代理键映射表（`operational_memory_gram_docs`），将文档逻辑身份与物理表 `rowid` 彻底解耦，投影重建不再导致基座失效或指向错误记忆；脏队列挂在 `operational_memory` 上按内容变化触发，记账与大小写变更不误标脏；分批 staging 并在发布事务内原子清理临时表。检索链路采用 CTE 延迟连接并由 Rust 原生算子（`vector_lake_core`）单流水线融合处理，消除冗余解包；当 `vector_lake_core` `0.2.10+` 激活且基座干净时，可由 `vector_lake/memory_ram_engine.py` 提供的有界常驻 RAM 索引与 `.cache/memory_ram_v1.bin` 二进制冷启快照直接应答。脏基表不服务，检索退回精确扫描。`--if-due` 根据基表可用性、500 个脏文档阈值、脏基线年龄、搜索成本摊销及交互式搜索阈值判断到期。守护进程提供定时维护；手工命令本身不要求守护进程运行。以实际 `due=` 和 `Watchdog Status` 判断维护状态。
 * `backup-retention`：只约束 `.meta/backups` 中的数据库副本，默认保留最新 3 份，其余受 12 GiB 预算约束；最新一份不会因超预算被删。`MEMORY/backup/` 中的页面恢复点不在此范围。
 * `idempotency-status` / `repair-idempotency`：检查唯一性等级，清理冗余幂等键以恢复完整唯一索引，不删除业务行。
 * `claim-pointer-report` / `claim-pointer-repair`：检查及摘除证据中的死 claim 指针，先记录回滚项；`--edges` 只修正可解析的目标页面键，不改边的出处页，不更新证据新鲜度。该入口不清理历史孤儿 operational memory，后者使用下述冻结范围维护脚本。
@@ -568,14 +569,15 @@ node --test tests/topology_ui.test.cjs
 |`vector_lake/cli_app.py`|CLI 命令与入口分支|
 |`vector_lake/mcp_server.py`|MCP 工具注册|
 |`vector_lake/mcp_skills.py`|SEP-2640（`io.modelcontextprotocol/skills`）技能发现、分层过滤与 SHA-256 清单挂载|
-|`vector_lake/tool_ingest.py`|摄取准备、认领与完成协议|
-|`vector_lake/mutation_coordinator.py`|受控 canonical mutation 与 outbox|
+|`vector_lake/tool_ingest.py`|摄取准备、增量 `.cache/raw_declared_v1.json` / `page_index_nodes` 候选加速、认领与完成协议|
+|`vector_lake/mutation_coordinator.py`|受控 canonical mutation 与 outbox（写入门采用 `write_gate_only` 快速故障检查）|
 |`vector_lake/claim_extractor.py` / `claim_migration.py`|完整断言身份、来源归属及显式分页迁移|
 |`vector_lake/tool_relations.py`|有界关系读取及缺口／来源说明|
 |`vector_lake/watchdog_app.py`|常驻消费与维护|
-|`vector_lake/native_core.py`|可选 Rust 原生扩展（`vector_lake_core`）ABI 版本门禁与受控加载|
-|`vector_lake/memory_ram_engine.py`|有界常驻 RAM 记忆检索引擎、快照失效控制与自动降级|
+|`vector_lake/native_core.py`|可选 Rust 原生扩展（`vector_lake_core` `0.2.10`）ABI 版本门禁与受控加载|
+|`vector_lake/memory_ram_engine.py`|有界常驻 RAM 记忆检索引擎、`.cache/memory_ram_v1.bin` 快照、`payload_cache` 与自动降级|
+|`vector_lake/page_ram_engine.py`|常驻 RAM 页面 FTS BM25 引擎、`.cache/page_ram_v1.bin` 快照与自动降级|
 |`vector_lake/runtime_identity.py`|只读进程身份、字节码指纹与原生扩展来源观测|
-|`scripts/ingest_runner.py`|宿主侧模型调用与结果提交|
+|`scripts/ingest_runner.py`|宿主侧模型调用（有界 `--concurrency` 1..16，默认 1）与结果提交|
 
 完整 [模块地图与技术细节](docs/ARCHITECTURE.md#module-map)、[运行限制与恢复](docs/OPERATIONS.md)、[配置参考](docs/CONFIGURATION.md)。本项目不随附 slash command 兼容层，MCP 是 Agent 主接口。

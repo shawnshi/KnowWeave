@@ -69,15 +69,43 @@ def update_operational_memory(memory_type: str, content: str) -> str:
                     read_template("wiki/operational_memory_mechanism.md") + "## 2. 证据时间线",
                     1,
                 )
-            body = re.sub(r"(?m)^- (\[\d{4}-\d{2}-\d{2}\])(?!\s+\[[A-Za-z]+\])", r"- \1 [Observation]", body)
+            sec2_match = re.search(r"(?m)^##\s*2\.\s*证据时间线[^\n]*\n?", body)
+            if sec2_match:
+                sec2_start = sec2_match.end()
+                next_heading = re.search(r"(?m)^##\s+", body[sec2_start:])
+                sec2_end = sec2_start + next_heading.start() if next_heading else len(body)
+                sec2_body = re.sub(
+                    r"(?m)^- (\[\d{4}-\d{2}-\d{2}\])(?!\s+\[[A-Za-z]+\])",
+                    r"- \1 [Observation]",
+                    body[sec2_start:sec2_end],
+                )
+                body = body[:sec2_start] + sec2_body + body[sec2_end:]
             file_content = f"---\n{dump_yaml(frontmatter, allow_unicode=True, default_flow_style=False, sort_keys=False)}---\n{body.lstrip()}"
         else:
             file_content = _new_memory_page(memory_type, title, now_iso)
 
-        if not file_content.endswith("\n"):
-            file_content += "\n"
         clean_content = re.sub(r"[\r\n]+", " ", content.strip())
-        file_content += render_template("wiki/operational_memory_entry.md", date=date_text, content=clean_content)
+        entry_line = render_template("wiki/operational_memory_entry.md", date=date_text, content=clean_content)
+        sec2_match = re.search(r"(?m)^##\s*2\.\s*证据时间线[^\n]*\n?", file_content)
+        if sec2_match:
+            sec2_start = sec2_match.end()
+            next_heading = re.search(r"(?m)^##\s+", file_content[sec2_start:])
+            if next_heading:
+                insert_at = sec2_start + next_heading.start()
+                prefix = file_content[:insert_at]
+                if not prefix.endswith("\n"):
+                    prefix += "\n"
+                if not entry_line.endswith("\n"):
+                    entry_line += "\n"
+                file_content = prefix + entry_line + file_content[insert_at:]
+            else:
+                if not file_content.endswith("\n"):
+                    file_content += "\n"
+                file_content += entry_line
+        else:
+            if not file_content.endswith("\n"):
+                file_content += "\n"
+            file_content += entry_line
 
         from vector_lake.mutation_coordinator import execute_mutation_plan
         ok, message = execute_mutation_plan(filename, content=file_content, is_delete=False)

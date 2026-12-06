@@ -108,8 +108,9 @@ def link_target_resolver():
     # alone would answer one with the other's index.  Same reason ``tool_timeline``'s parity
     # fingerprint carries the path.
     data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+    total_changes = int(conn.total_changes)
     adj_gen = adjacency_generation()
-    fingerprint = (str(get_db_path()), count, highest, data_version, adj_gen)
+    fingerprint = (str(get_db_path()), count, highest, data_version, total_changes, adj_gen)
     with _LINK_RESOLVER_LOCK:
         if _LINK_RESOLVER_CACHE["fingerprint"] == fingerprint:
             return _LINK_RESOLVER_CACHE["resolver"]
@@ -312,7 +313,7 @@ def _stored_edge_state(conn):
     return (row[0], row[1]) if row is not None else None
 
 
-def refresh_page_index_projection(index_data: dict, node_keys=None) -> dict:
+def refresh_page_index_projection(index_data: dict, node_keys=None, *, _expected_stamp: tuple | None = None) -> dict:
     """Project ``index_data`` into SQLite and record the index.json stamp.
 
     ``node_keys`` restricts the upsert to those nodes, which is what the indexer's
@@ -325,9 +326,9 @@ def refresh_page_index_projection(index_data: dict, node_keys=None) -> dict:
     nodes = index_data.get("nodes") or {}
     partial_keys = None if node_keys is None else [str(key) for key in node_keys]
     if partial_keys is not None:
-        projected = conn.execute("SELECT COUNT(*) FROM page_index_nodes").fetchone()[0]
-        if projected != len(nodes):
-            partial_keys = None  # a page was added or removed: refresh everything
+        projected_keys = {str(row[0]) for row in conn.execute("SELECT node_key FROM page_index_nodes")}
+        if projected_keys != {str(key) for key in nodes}:
+            partial_keys = None  # page membership changed: refresh everything
 
     if partial_keys is None:
         rows = [_node_columns(str(key), node) for key, node in nodes.items()]
@@ -347,7 +348,7 @@ def refresh_page_index_projection(index_data: dict, node_keys=None) -> dict:
     # affected-row count, so callers need no result-schema change.
     written = len(rows)
 
-    stamp = index_file_stamp()
+    stamp = _expected_stamp if _expected_stamp is not None else index_file_stamp()
     edge_changed = True
     for_edge_digest: str | None = None
     if "weighted_edges" not in index_data:
@@ -454,7 +455,7 @@ def ensure_page_index_projection() -> bool:
     except Exception as exc:  # noqa: BLE001 - surfaced as a degraded read
         log.error("Failed to read index.json: %s", exc)
         raise
-    refresh_page_index_projection(index_data)
+    refresh_page_index_projection(index_data, _expected_stamp=stamp)
     clear_projection_stale()
     log.info(
         "Rebuilt the page index projection from %s (%s nodes).",
@@ -554,7 +555,10 @@ def _build_name_index_snapshot(entries: list[tuple[str, dict]]):
 def _sqlite_name_index_snapshot():
     conn = get_connection()
     with read_snapshot():
-        state = conn.execute("SELECT * FROM page_index_state WHERE singleton=1").fetchone()
+        try:
+            state = conn.execute("SELECT * FROM page_index_state WHERE singleton=1").fetchone()
+        except sqlite3.OperationalError:
+            return None
         if state is None:
             return None
         key = (
@@ -616,11 +620,13 @@ def _complete_name_mentions(query: str, key: str, node: dict) -> list[tuple[int,
             if start == -1:
                 break
             end = start + name_len
-            pos = end
             if _word_char(name[0]) and start and _word_char(text[start - 1]):
+                pos = start + 1
                 continue
             if _word_char(name[-1]) and end < text_len and _word_char(text[end]):
+                pos = start + 1
                 continue
+            pos = end
             spans.append((start, end))
     return spans
 
@@ -819,7 +825,10 @@ class _SqliteCatalog:
         entries, matcher, edition_map = snapshot
         if matcher is None:
             return entries
-        ordinals = set(matcher.match_ordinals(query.lower()))
+        try:
+            ordinals = set(matcher.match_ordinals(query.lower()))
+        except UnicodeEncodeError:
+            return entries
         if edition is not None:
             ordinals.update(edition_map.get((edition[0], edition[1]), ()))
         if not ordinals:
@@ -831,6 +840,9 @@ class _SqliteCatalog:
 
     def adjacency(self) -> dict[str, list[tuple[str, float]]]:
         return adjacency()
+
+    def adjacency_readonly(self):
+        return adjacency_readonly()
 
     def scoped_adjacency(self, domain="", cluster="") -> ScopedAdjacency:
         with _adjacency_lock:
@@ -914,7 +926,10 @@ class _FileCatalog:
         entries, matcher, edition_map = self._name_snapshot
         if matcher is None:
             return entries
-        ordinals = set(matcher.match_ordinals(query.lower()))
+        try:
+            ordinals = set(matcher.match_ordinals(query.lower()))
+        except UnicodeEncodeError:
+            return entries
         if edition is not None:
             ordinals.update(edition_map.get((edition[0], edition[1]), ()))
         if not ordinals:
@@ -959,13 +974,9 @@ class _FileCatalog:
             weight = float(edge.get("weight", 1.0) or 0.0)
             # Preserve file-catalog key order and empty visible adjacency rows,
             # without retaining a second, full adjacency for a scoped request.
-            if source in visible:
-                table.setdefault(source, [])
-            if target in visible:
-                table.setdefault(target, [])
             if source in visible and target in visible:
-                table[source].append((target, weight))
-                table[target].append((source, weight))
+                table.setdefault(source, []).append((target, weight))
+                table.setdefault(target, []).append((source, weight))
         return table
 
     def node_summary_lines(self, limit: int = 50) -> list[str]:
@@ -1041,7 +1052,7 @@ def _catalog_cache_key():
         stat = path.stat()
     except OSError:
         return None
-    return (str(path), stat.st_mtime, stat.st_size)
+    return (str(path), stat.st_mtime_ns, stat.st_size)
 
 
 def reset_catalog_cache() -> None:
@@ -1054,6 +1065,9 @@ def reset_catalog_cache() -> None:
         _scoped_adjacencies.clear()
     with _NAME_INDEX_LOCK:
         _NAME_INDEX_CACHE.clear()
+    with _NODE_JSON_LOCK:
+        _NODE_JSON_CACHE.clear()
+        _FILTER_FIELDS_CACHE.clear()
 
 
 def read_catalog():
@@ -1100,21 +1114,71 @@ def read_catalog():
     return catalog, _fallback_note()
 
 
+_NODE_JSON_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_FILTER_FIELDS_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_NODE_JSON_LOCK = threading.RLock()
+_NODE_JSON_CACHE_LIMIT = 2048
+
+
+def _read_stamp(conn) -> tuple | None:
+    if conn.in_transaction:
+        try:
+            if not bool(conn.execute("PRAGMA query_only").fetchone()[0]):
+                return None
+        except Exception:
+            return None
+    try:
+        dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        return (str(get_db_path()), dv, int(conn.total_changes), sv)
+    except Exception:
+        return None
+
+
 def nodes_by_key(keys) -> dict[str, dict]:
     """Full node dicts for ``keys``, preserving the caller's key order."""
     ordered = [str(key) for key in keys]
     if not ordered:
         return {}
     conn = get_connection()
+    stamp = _read_stamp(conn)
     found: dict[str, dict] = {}
-    for start in range(0, len(ordered), 900):
-        chunk = ordered[start : start + 900]
-        placeholders = ",".join("?" for _ in chunk)
-        for row in conn.execute(
-            f"SELECT node_key, node_json FROM page_index_nodes WHERE node_key IN ({placeholders})",
-            chunk,
-        ):
-            found[str(row["node_key"])] = json.loads(row["node_json"])
+    missing: list[str] = []
+    if stamp is not None:
+        with _NODE_JSON_LOCK:
+            for key in ordered:
+                if key in found:
+                    continue
+                cache_key = (stamp, key)
+                cached = _NODE_JSON_CACHE.get(cache_key)
+                if cached is not None:
+                    _NODE_JSON_CACHE.move_to_end(cache_key)
+                    found[key] = dict(cached)
+                elif key not in missing:
+                    missing.append(key)
+    else:
+        missing = list(dict.fromkeys(ordered))
+    if missing:
+        fetched: dict[str, dict] = {}
+        for start in range(0, len(missing), 900):
+            chunk = missing[start : start + 900]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT node_key, node_json FROM page_index_nodes WHERE node_key IN ({placeholders})",
+                chunk,
+            ):
+                k = str(row["node_key"])
+                parsed = json.loads(row["node_json"])
+                fetched[k] = parsed
+                found[k] = dict(parsed)
+        if stamp is not None and fetched:
+            with _NODE_JSON_LOCK:
+                for k, parsed in fetched.items():
+                    cache_key = (stamp, k)
+                    _NODE_JSON_CACHE[cache_key] = parsed
+                    _NODE_JSON_CACHE.move_to_end(cache_key)
+                while len(_NODE_JSON_CACHE) > _NODE_JSON_CACHE_LIMIT:
+                    _NODE_JSON_CACHE.popitem(last=False)
     return {key: found[key] for key in ordered if key in found}
 
 
@@ -1138,15 +1202,44 @@ def filter_fields(keys) -> dict[str, dict]:
         return {}
     columns = ", ".join(FILTER_FIELDS)
     conn = get_connection()
+    stamp = _read_stamp(conn)
     found: dict[str, dict] = {}
-    for start in range(0, len(ordered), 900):
-        chunk = ordered[start : start + 900]
-        placeholders = ",".join("?" for _ in chunk)
-        for row in conn.execute(
-            f"SELECT node_key, {columns} FROM page_index_nodes WHERE node_key IN ({placeholders})",
-            chunk,
-        ):
-            found[str(row["node_key"])] = {name: row[name] for name in FILTER_FIELDS}
+    missing: list[str] = []
+    if stamp is not None:
+        with _NODE_JSON_LOCK:
+            for key in ordered:
+                if key in found:
+                    continue
+                cache_key = (stamp, key)
+                cached = _FILTER_FIELDS_CACHE.get(cache_key)
+                if cached is not None:
+                    _FILTER_FIELDS_CACHE.move_to_end(cache_key)
+                    found[key] = dict(cached)
+                elif key not in missing:
+                    missing.append(key)
+    else:
+        missing = list(dict.fromkeys(ordered))
+    if missing:
+        fetched: dict[str, dict] = {}
+        for start in range(0, len(missing), 900):
+            chunk = missing[start : start + 900]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT node_key, {columns} FROM page_index_nodes WHERE node_key IN ({placeholders})",
+                chunk,
+            ):
+                k = str(row["node_key"])
+                val = {name: row[name] for name in FILTER_FIELDS}
+                fetched[k] = val
+                found[k] = dict(val)
+        if stamp is not None and fetched:
+            with _NODE_JSON_LOCK:
+                for k, val in fetched.items():
+                    cache_key = (stamp, k)
+                    _FILTER_FIELDS_CACHE[cache_key] = val
+                    _FILTER_FIELDS_CACHE.move_to_end(cache_key)
+                while len(_FILTER_FIELDS_CACHE) > _NODE_JSON_CACHE_LIMIT:
+                    _FILTER_FIELDS_CACHE.popitem(last=False)
     return {key: found[key] for key in ordered if key in found}
 
 
@@ -1164,7 +1257,7 @@ def node_summary_lines(limit: int = 50) -> list[str]:
 # --- adjacency --------------------------------------------------------------
 
 _adjacency_lock = threading.RLock()
-_adjacency: dict = {"stamp": None, "data": None, "generation": 0}
+_adjacency: dict = {"stamp": None, "data": None, "frozen": None, "generation": 0}
 _scoped_adjacencies: OrderedDict = OrderedDict()
 
 
@@ -1209,6 +1302,8 @@ def _scoped_adjacency(key, build) -> ScopedAdjacency:
 def scoped_adjacency_is_cached(table) -> bool:
     """Whether a native prepared index may retain this bounded snapshot."""
     with _adjacency_lock:
+        if _adjacency.get("frozen") is table:
+            return True
         return any(entry[0] is table for entry in _scoped_adjacencies.values())
 
 
@@ -1216,51 +1311,48 @@ def _invalidate_adjacency() -> None:
     with _adjacency_lock:
         _adjacency["stamp"] = None
         _adjacency["data"] = None
+        _adjacency["frozen"] = None
         _adjacency["generation"] += 1
         _scoped_adjacencies.clear()
     with _NAME_INDEX_LOCK:
         _NAME_INDEX_CACHE.clear()
 
 
+def _current_db_adjacency_sig():
+    if not get_db_path().exists():
+        return None
+    try:
+        conn = get_connection()
+        state = conn.execute(
+            "SELECT index_mtime, index_size, edge_count, updated_at FROM page_index_state WHERE singleton = 1"
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if state is None:
+        return (str(get_db_path()), None)
+    return (str(get_db_path()), float(state[0] or 0.0), int(state[1] or 0), int(state[2] or 0), str(state[3] or ""))
+
+
 def adjacency_generation() -> int:
     """Identity of the current adjacency object, for callers keying their own derived caches.
 
-    Bumped on invalidation and again whenever the table is rebuilt, so a derived structure (the
-    prepared PPR index) is dropped exactly when the graph changes instead of on a timer.  A timer
-    would either rebuild a 6 095-node index for nothing or serve one built from a stale graph.
+    Bumped on invalidation, cross-process state change, and whenever the table is rebuilt.
     """
+    sig = _current_db_adjacency_sig()
     with _adjacency_lock:
+        if sig is not None:
+            prev = _adjacency.get("db_sig")
+            if prev is not None and prev != sig:
+                _adjacency["stamp"] = None
+                _adjacency["data"] = None
+                _adjacency["frozen"] = None
+                _adjacency["generation"] = int(_adjacency.get("generation", 0)) + 1
+                _scoped_adjacencies.clear()
+            _adjacency["db_sig"] = sig
         return int(_adjacency["generation"])
 
 
-def adjacency() -> dict[str, list[tuple[str, float]]]:
-    """Undirected weighted adjacency, identical to the ``weighted_edges`` build.
-
-    ``ORDER BY rowid`` reproduces ``index.json``'s edge order (verified against
-    the live corpus), so the two-step personalised PageRank walk -- which is
-    order-sensitive for zero-mass candidates -- stays bit-identical.
-    """
-    conn = get_connection()
-    # Keyed on the recorded edge-content digest, not on the ``index.json`` stamp.  The stamp is
-    # ``(mtime, size)`` and moves on every rewrite, including the ones that leave the topology
-    # untouched (a page edit with no link change, a governance pass, a decay tick).  Measured on the
-    # live 20 146-edge graph: rebuilding this table costs 84 ms and rebuilding the prepared PPR index
-    # on top of it another 89 ms, and the walk that follows is 5 ms -- so an unrelated rewrite used
-    # to add ~173 ms to the next query and to drop a structure that had not gone stale.  The digest
-    # is written only after the edge rows are committed (see ``refresh_page_index_projection``), and
-    # it covers edge order, so it answers "is this the same graph" rather than "was this the same
-    # file".  A database without the column keeps the file stamp.
-    stored = _stored_edge_state(conn)
-    if stored is not None and stored[1]:
-        stamp = ("edge_digest", str(stored[1]), int(stored[0] or 0))
-    else:
-        edge_count = conn.execute("SELECT COUNT(*) FROM page_index_edges").fetchone()[0]
-        stamp = (str(get_index_path()), index_file_stamp(), int(edge_count or 0))
-    with _adjacency_lock:
-        if _adjacency["stamp"] == stamp and _adjacency["data"] is not None:
-            return _adjacency["data"]
-    from vector_lake import retrieval_runtime as _runtime
-    _runtime.counter('adjacency_build')
+def _build_adjacency_table(conn) -> dict[str, list[tuple[str, float]]]:
     table: dict[str, list[tuple[str, float]]] = {}
     for source, target, weight in conn.execute(
         "SELECT source_key, target_key, weight FROM page_index_edges ORDER BY sequence"
@@ -1270,11 +1362,69 @@ def adjacency() -> dict[str, list[tuple[str, float]]]:
         weight = float(weight if weight is not None else 1.0)
         table.setdefault(source, []).append((target, weight))
         table.setdefault(target, []).append((source, weight))
-    with _adjacency_lock:
-        _adjacency["stamp"] = stamp
-        _adjacency["data"] = table
-        _adjacency["generation"] = int(_adjacency.get("generation", 0)) + 1
     return table
+
+
+def adjacency() -> dict[str, list[tuple[str, float]]]:
+    """Undirected weighted adjacency, identical to the ``weighted_edges`` build.
+
+    ``ORDER BY sequence`` reproduces ``index.json``'s edge order (verified against
+    the live corpus), so the two-step personalised PageRank walk -- which is
+    order-sensitive for zero-mass candidates -- stays bit-identical.
+    """
+    conn = get_connection()
+    if conn.in_transaction:
+        return _build_adjacency_table(conn)
+    with read_snapshot():
+        stored = _stored_edge_state(conn)
+        if stored is not None and stored[1]:
+            stamp = ("edge_digest", str(stored[1]), int(stored[0] or 0), str(get_db_path()))
+        else:
+            edge_count = conn.execute("SELECT COUNT(*) FROM page_index_edges").fetchone()[0]
+            stamp = (str(get_index_path()), index_file_stamp(), int(edge_count or 0), str(get_db_path()))
+        with _adjacency_lock:
+            if _adjacency["stamp"] == stamp and _adjacency["data"] is not None:
+                return {k: list(v) for k, v in _adjacency["data"].items()}
+        from vector_lake import retrieval_runtime as _runtime
+        _runtime.counter('adjacency_build')
+        table = _build_adjacency_table(conn)
+        with _adjacency_lock:
+            _adjacency["stamp"] = stamp
+            _adjacency["data"] = table
+            _adjacency["frozen"] = None
+            _adjacency["generation"] = int(_adjacency.get("generation", 0)) + 1
+            return {k: list(v) for k, v in table.items()}
+
+
+def adjacency_readonly():
+    """Immutable cached view of global adjacency so prepared PPR retains constant identity."""
+    conn = get_connection()
+    if conn.in_transaction:
+        return _build_adjacency_table(conn)
+    with read_snapshot():
+        stored = _stored_edge_state(conn)
+        if stored is not None and stored[1]:
+            stamp = ("edge_digest", str(stored[1]), int(stored[0] or 0), str(get_db_path()))
+        else:
+            edge_count = conn.execute("SELECT COUNT(*) FROM page_index_edges").fetchone()[0]
+            stamp = (str(get_index_path()), index_file_stamp(), int(edge_count or 0), str(get_db_path()))
+        with _adjacency_lock:
+            if _adjacency["stamp"] == stamp and _adjacency["data"] is not None:
+                frozen = _adjacency.get("frozen")
+                if frozen is None:
+                    frozen = _freeze_adjacency(_adjacency["data"])
+                    _adjacency["frozen"] = frozen
+                return frozen
+        from vector_lake import retrieval_runtime as _runtime
+        _runtime.counter('adjacency_build')
+        table = _build_adjacency_table(conn)
+        frozen = _freeze_adjacency(table)
+        with _adjacency_lock:
+            _adjacency["stamp"] = stamp
+            _adjacency["data"] = table
+            _adjacency["frozen"] = frozen
+            _adjacency["generation"] = int(_adjacency.get("generation", 0)) + 1
+            return frozen
 
 
 def _utc_now() -> str:

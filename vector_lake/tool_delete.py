@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 from datetime import datetime, timezone
@@ -53,9 +54,11 @@ def delete_source(raw_path: str, dry_run: bool = True) -> str:
         return "Wiki directory not found."
 
     actions = []
+    seen_files = set()
     for filename in os.listdir(wiki_dir):
         if not filename.endswith(".md") or filename in ("index.md", "log.md", "overview.md"):
             continue
+        seen_files.add(filename.lower())
 
         filepath = os.path.join(wiki_dir, filename)
         try:
@@ -75,6 +78,38 @@ def delete_source(raw_path: str, dry_run: bool = True) -> str:
             new_sources = [source for source in sources if not _references_raw_source(source)]
             frontmatter["sources"] = new_sources
             actions.append(("REMOVE_REF", filepath, f"{filename}: {len(sources)}→{len(new_sources)} sources", frontmatter, body))
+
+    try:
+        from vector_lake import db_store
+
+        if db_store.get_db_path().exists():
+            db_rows = db_store.get_connection().execute(
+                "SELECT f_page_key, data_json FROM entities WHERE f_page_key IS NOT NULL AND f_page_key != ''"
+            ).fetchall()
+            for row in db_rows:
+                page_key = str(row["f_page_key"] or "").strip()
+                if not page_key:
+                    continue
+                filename = f"{page_key}.md"
+                if filename.lower() in seen_files or filename in ("index.md", "log.md", "overview.md"):
+                    continue
+                seen_files.add(filename.lower())
+                try:
+                    record = json.loads(row["data_json"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                sources = normalize_sources(record.get("sources", []))
+                is_source_page = filename.lower() == canonical_source_page
+                has_source_ref = any(_references_raw_source(source) for source in sources)
+                if not (is_source_page or has_source_ref):
+                    continue
+                if len(sources) <= 1 or is_source_page:
+                    filepath = os.path.join(wiki_dir, filename)
+                    actions.append(("DELETE", filepath, f"{filename} (canonical-only)", None, None))
+    except Exception:
+        pass
 
     lines = [f"[CASCADE DELETE] Requested raw source: {raw_path}"]
     if os.path.exists(raw_path):
@@ -101,7 +136,7 @@ def delete_source(raw_path: str, dry_run: bool = True) -> str:
 
     # A cascade delete unlinks Markdown with no undo.  Keep a recovery point for
     # every page this run removes, as `tool_gc` already does for its deletes.
-    deletions = [filepath for action, filepath, _, _, _ in actions if action == "DELETE"]
+    deletions = [filepath for action, filepath, _, _, _ in actions if action == "DELETE" and os.path.exists(filepath)]
     if deletions:
         import shutil
 
@@ -117,17 +152,33 @@ def delete_source(raw_path: str, dry_run: bool = True) -> str:
                     f"in {backup_dir} ({exc}). No changes were made."
                 )
 
+    from vector_lake import db_store, governance_store
     from vector_lake.mutation_coordinator import execute_mutation_batch
+
+    target_keys = {os.path.splitext(os.path.basename(filepath))[0] for _, filepath, _, _, _ in actions}
+    versions = {}
+    if target_keys and db_store.get_db_path().exists():
+        try:
+            versions = governance_store.canonical_page_versions(target_keys)
+        except Exception:
+            versions = {}
 
     mutations = []
     for action, filepath, _, frontmatter, body in actions:
         filename = os.path.basename(filepath)
+        page_key = filename[:-3] if filename.endswith(".md") else filename
         if action == "DELETE":
-            mutations.append({"filename": filename, "is_delete": True})
+            entry = {"filename": filename, "is_delete": True}
+            if page_key in versions:
+                entry["expected_version"] = versions[page_key]
+            mutations.append(entry)
             deleted += 1
         elif action == "REMOVE_REF":
             fm_str = dump_yaml(frontmatter, allow_unicode=True, sort_keys=False)
-            mutations.append({"filename": filename, "content": f"---\n{fm_str}---\n{body}"})
+            entry = {"filename": filename, "content": f"---\n{fm_str}---\n{body}"}
+            if page_key in versions:
+                entry["expected_version"] = versions[page_key]
+            mutations.append(entry)
             updated += 1
 
     if mutations:
@@ -148,9 +199,10 @@ def delete_source(raw_path: str, dry_run: bool = True) -> str:
             raw_deleted = True
             log.info(f"Deleted raw source: {raw_path}")
         except Exception as e:
+            failures.append(f"DELETE_RAW: {e}")
             log.warning(f"Failed to delete raw source {raw_path}: {e}")
 
-    if raw_deleted:
+    if not failures and (raw_deleted or not os.path.exists(raw_path)):
         _forget_processed_file(raw_path_obj)
 
     lines.append("")

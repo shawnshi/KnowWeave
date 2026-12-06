@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime
+import math
 from pathlib import Path
 from typing import Any
 
-from vector_lake.wiki_utils import get_purpose_path, read_ingest_item_content
+import yaml
+
+from vector_lake.wiki_utils import get_purpose_path, normalize_sources, read_ingest_item_content
 from vector_lake.yaml_utils import load_yaml
 from vector_lake.template_loader import render_template
 
@@ -21,7 +24,7 @@ ALLOWED_SCOPES = {"core", "edge", "other"}
 
 
 def _as_string_list(value: Any, field: str) -> list[str]:
-    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+    if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
         raise PurposeContractError(f"purpose contract field '{field}' must be a non-empty list of strings.")
     return [item.strip() for item in value]
 
@@ -31,11 +34,17 @@ def _parse_frontmatter(content: str) -> dict[str, Any]:
     content = content.replace("\r\n", "\n")
     if not content.startswith("---\n"):
         raise PurposeContractError("purpose.md must start with YAML frontmatter.")
-    _, separator, remainder = content.partition("\n---\n")
-    if not separator:
+    if "\n---\n" in content:
+        close_idx = content.index("\n---\n")
+    elif content.endswith("\n---"):
+        close_idx = len(content) - 4
+    else:
         raise PurposeContractError("purpose.md frontmatter is not closed.")
-    yaml_text = content[4:content.index("\n---\n")]
-    parsed = load_yaml(yaml_text) or {}
+    yaml_text = content[4:close_idx]
+    try:
+        parsed = load_yaml(yaml_text) or {}
+    except yaml.YAMLError as exc:
+        raise PurposeContractError(f"purpose.md frontmatter has invalid YAML: {exc}") from exc
     if not isinstance(parsed, dict):
         raise PurposeContractError("purpose.md frontmatter must be a YAML object.")
     return parsed
@@ -63,11 +72,14 @@ def validate_purpose_contract(contract: dict[str, Any]) -> dict[str, Any]:
     contract["purpose_version"] = version
 
     contract["intent_keywords"] = _as_string_list(contract.get("intent_keywords"), "intent_keywords")
+    raw_boost = contract.get("intent_weight_boost", 0.0)
+    if isinstance(raw_boost, bool):
+        raise PurposeContractError("intent_weight_boost must be numeric.")
     try:
-        weight_boost = float(contract.get("intent_weight_boost", 0.0))
+        weight_boost = float(raw_boost)
     except (TypeError, ValueError) as exc:
         raise PurposeContractError("intent_weight_boost must be numeric.") from exc
-    if not 0.0 <= weight_boost <= 1.0:
+    if not math.isfinite(weight_boost) or not 0.0 <= weight_boost <= 1.0:
         raise PurposeContractError("intent_weight_boost must be between 0.0 and 1.0.")
     contract["intent_weight_boost"] = weight_boost
 
@@ -81,7 +93,7 @@ def validate_purpose_contract(contract: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(evidence_tiers, dict) or not evidence_tiers:
         raise PurposeContractError("purpose contract requires evidence_tiers.")
     for tier, definition in evidence_tiers.items():
-        if not isinstance(tier, str) or not isinstance(definition, str) or not definition.strip():
+        if not isinstance(tier, str) or not tier.strip() or not isinstance(definition, str) or not definition.strip():
             raise PurposeContractError("evidence_tiers must map non-empty names to definitions.")
 
     sir_registry = contract.get("sir_registry")
@@ -95,6 +107,7 @@ def validate_purpose_contract(contract: dict[str, Any]) -> dict[str, Any]:
         if not sir_id or sir_id in sir_ids:
             raise PurposeContractError("each SIR requires a unique id.")
         sir_ids.add(sir_id)
+        sir["id"] = sir_id
         if str(sir.get("status", "")).lower() not in {"active", "deprecated", "draft"}:
             raise PurposeContractError(f"{sir_id}: unsupported status.")
         try:
@@ -106,12 +119,18 @@ def validate_purpose_contract(contract: dict[str, Any]) -> dict[str, Any]:
     policy = contract.get("synthesis_policy")
     if not isinstance(policy, dict):
         raise PurposeContractError("purpose contract requires a synthesis_policy object.")
+    raw_min_sources = policy.get("min_distinct_sources")
+    raw_min_intensity = policy.get("min_tension_intensity")
+    if isinstance(raw_min_sources, bool) or isinstance(raw_min_sources, float) or isinstance(raw_min_intensity, bool):
+        raise PurposeContractError("synthesis_policy has invalid thresholds.")
     try:
-        minimum_sources = int(policy.get("min_distinct_sources"))
-        minimum_intensity = float(policy.get("min_tension_intensity"))
+        if isinstance(raw_min_sources, str):
+            raw_min_sources = raw_min_sources.strip()
+        minimum_sources = int(raw_min_sources)
+        minimum_intensity = float(raw_min_intensity)
     except (TypeError, ValueError) as exc:
         raise PurposeContractError("synthesis_policy has invalid thresholds.") from exc
-    if minimum_sources < 2 or not 0.0 <= minimum_intensity <= 1.0:
+    if minimum_sources < 2 or not math.isfinite(minimum_intensity) or not 0.0 <= minimum_intensity <= 1.0:
         raise PurposeContractError("synthesis_policy thresholds are out of range.")
     policy["min_distinct_sources"] = minimum_sources
     policy["min_tension_intensity"] = minimum_intensity
@@ -221,24 +240,44 @@ def validate_ingest_payload(items: list[dict[str, Any]], contract: dict[str, Any
     return records
 
 
+def _canonical_ref_key(value: str) -> str:
+    text = str(value or "").strip()
+    if text.startswith("[[") and text.endswith("]]"):
+        text = text[2:-2].split("|")[0].strip()
+    if not text:
+        return ""
+    norm = normalize_sources([text])
+    cleaned = norm[0] if norm else text
+    return cleaned.removesuffix(".md").strip()
+
+
 def build_synthesis_proposals(records: list[dict[str, Any]], contract: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     contract = contract or load_purpose_contract()
     buckets: dict[str, dict[str, Any]] = defaultdict(lambda: {"sources": set(), "pages": set(), "intensities": []})
     for record in records:
-        sources = set(_normalise_sources(record.get("sources")))
+        sources = {_canonical_ref_key(src) for src in _normalise_sources(record.get("sources"))}
+        sources.discard("")
         if not sources:
             continue
-        for edge in record.get("tension_edges", []):
-            if not isinstance(edge, dict) or not str(edge.get("target", "")).strip():
+        for edge in record.get("tension_edges") or []:
+            if not isinstance(edge, dict):
                 continue
-            target = str(edge["target"]).strip()
+            target = _canonical_ref_key(edge.get("target", ""))
+            if not target:
+                continue
+            raw_intensity = edge.get("intensity", 0.0)
+            if isinstance(raw_intensity, bool):
+                continue
+            try:
+                intensity = float(raw_intensity)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(intensity) or intensity <= 0.0:
+                continue
             bucket = buckets[target]
             bucket["sources"].update(sources)
             bucket["pages"].add(str(record.get("filename", "")))
-            try:
-                bucket["intensities"].append(float(edge.get("intensity", 0.0)))
-            except (TypeError, ValueError):
-                continue
+            bucket["intensities"].append(intensity)
 
     policy = contract["synthesis_policy"]
     proposals = []
@@ -261,10 +300,12 @@ def build_synthesis_proposals(records: list[dict[str, Any]], contract: dict[str,
     return proposals
 
 
-def review_sir_lifecycle(as_of: str | date | None = None, contract: dict[str, Any] | None = None) -> list[dict[str, str]]:
+def review_sir_lifecycle(as_of: str | date | datetime | None = None, contract: dict[str, Any] | None = None) -> list[dict[str, str]]:
     contract = contract or load_purpose_contract()
     if as_of is None:
         review_date = date.today()
+    elif isinstance(as_of, datetime):
+        review_date = as_of.date()
     elif isinstance(as_of, date):
         review_date = as_of
     else:

@@ -278,6 +278,7 @@ def _fetch_payloads_by_memory_id(memory_ids):
 #: candidate generator and defers to the streaming scan.  Above it the per-row mask scan is the
 #: cheaper shape; below it, one indexed read of a few hundred rows beats streaming 88 MB of JSON.
 MAX_INDEX_CANDIDATES = 4000
+_DEFAULT_MAX_INDEX_CANDIDATES = MAX_INDEX_CANDIDATES
 
 
 def _index_rows(conn, docs):
@@ -351,7 +352,9 @@ def _index_views(terms, windows, domain, cluster, budget, *,
     from vector_lake import scoped_retrieval_index as indexes
 
     conn = store.get_connection()
-    if store._memory_search_backend() == 'gram':
+    if any(ord(ch) > 127 and ch.lower() != ch.upper() for term in terms for ch in term):
+        return None
+    if store._memory_search_backend() == 'gram' and MAX_INDEX_CANDIDATES >= _DEFAULT_MAX_INDEX_CANDIDATES:
         eff_windows = [
             (limit, history, types)
             for limit, (_, history, types) in zip(

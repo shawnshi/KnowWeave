@@ -144,7 +144,10 @@ class PlannedCatalog:
     def match_name_entries(self, query: str, edition=None):
         inner = getattr(self.catalog, 'match_name_entries', None)
         if not callable(inner):
-            rows = self.catalog.iter_name_fields()
+            iter_fn = getattr(self.catalog, 'iter_name_fields', None)
+            if not callable(iter_fn):
+                return []
+            rows = iter_fn()
             try:
                 return [(key, node) for key, node in rows if self.plan.accepts(node)]
             finally:

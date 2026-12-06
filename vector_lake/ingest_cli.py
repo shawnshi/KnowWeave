@@ -193,7 +193,9 @@ def _extract_agy_response(stdout: str) -> str:
         or str(result_event.get("status") or "").upper() == "ERROR"
         or not isinstance(result_event.get("response"), str)
     ):
-        raise ValueError("agy CLI returned an error or omitted its final response")
+        detail = str(result_event.get("error") or "").strip()[:200] if isinstance(result_event, dict) else ""
+        suffix = f": {detail}" if detail else ""
+        raise ValueError(f"agy CLI returned an error or omitted its final response{suffix}")
     return result_event["response"]
 
 

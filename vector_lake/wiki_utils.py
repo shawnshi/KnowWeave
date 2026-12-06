@@ -70,8 +70,12 @@ def canonical_source_name(raw_path: str) -> str:
     papers sat un-ingested for exactly this reason.
     """
     basename = Path(str(raw_path)).stem
-    safe = re.sub(r"[^0-9A-Za-z一-鿿]+", "-", basename).strip("-")
-    return f"Source_{safe or 'unnamed'}.md"
+    safe = re.sub(r"[^0-9A-Za-z\u4e00-\u9fa5]+", "-", basename).strip("-")
+    if len(safe) > 110:
+        safe = safe[:110].strip("-")
+    if not safe:
+        safe = "unnamed"
+    return f"Source_{safe}.md"
 
 
 def entity_identity_key(name: str) -> str:
@@ -111,8 +115,9 @@ def normalize_entity_name(name: str) -> str:
     Use :func:`entity_identity_key` to compare two names.
     """
     prefix = ""
+    lowered = name.lower()
     for p in VALID_PREFIXES:
-        if name.startswith(p):
+        if lowered.startswith(p.lower()):
             prefix = p
             name = name[len(p):]
             break
@@ -123,11 +128,16 @@ def normalize_entity_name(name: str) -> str:
     return f"{prefix}{name}"
 
 def validate_wiki_filename(filename: str):
-    if filename in SYSTEM_WHITELIST or filename.startswith("System_"):
-        return
-    
+    if not filename or "\x00" in filename or "/" in filename or "\\" in filename or ".." in filename:
+        raise ValueError(f"Invalid characters: '{filename}' contains forbidden path traversal or NUL characters.")
+
     if not filename.endswith(".md"):
         raise ValueError(f"Invalid suffix: '{filename}' must end with .md")
+
+    if filename in SYSTEM_WHITELIST or filename.startswith("System_"):
+        if len(filename) > 120:
+            raise ValueError(f"Length limit exceeded: '{filename}' is over 120 characters.")
+        return
         
     if not filename.startswith(VALID_PREFIXES):
         raise ValueError(f"Invalid prefix: '{filename}' must start with one of {VALID_PREFIXES}")
@@ -143,7 +153,11 @@ def validate_wiki_filename(filename: str):
         raise ValueError(f"Strict Naming Violation: '{filename}' must match pattern [Type]_[MainName]-[SubName].md")
         
     core_name = filename.split("_", 1)[1][:-3] if "_" in filename else filename[:-3]
-    if len(core_name.strip()) <= 1 and (core_name.isalpha() or '\u4e00' <= core_name <= '\u9fff'):
+    if (
+        not filename.startswith("Source_")
+        and len(core_name.strip()) <= 1
+        and (core_name.isalpha() or "\u4e00" <= core_name <= "\u9fa5")
+    ):
         raise ValueError(f"Anti-cheat triggered: Core name '{core_name}' is too short.")
         
     if len(filename) > 120:
@@ -349,7 +363,12 @@ def resolve_ingest_source_path(raw) -> Path | None:
     if _has_reserved_device_component(path):
         return None
     try:
-        if path.exists() and _has_link_or_junction_ancestor(path, raw_root if str(path).startswith(str(raw_root)) else None):
+        stop_at = raw_root if str(path).startswith(str(raw_root)) else None
+        # Check every existing lexical ancestor even when the leaf path does not yet exist.
+        probe = path if path.exists() else path.parent
+        while not probe.exists() and probe != probe.parent and (stop_at is None or probe != stop_at):
+            probe = probe.parent
+        if probe.exists() and _has_link_or_junction_ancestor(probe, stop_at):
             return None
         resolved = path.resolve()
     except (OSError, RuntimeError, ValueError):
@@ -402,6 +421,10 @@ def read_ingest_item_content(item: dict, *, required: bool = False) -> str:
     if path is None:
         if required:
             raise ValueError(f"ingest item filepath is outside the raw root: {raw}")
+        return ""
+    if is_private_raw_source(str(path)) or is_excluded_raw_path(path, load_config().get("exclude_paths", [])):
+        if required:
+            raise ValueError(f"ingest item filepath is in an excluded directory: {raw}")
         return ""
     try:
         text = path.read_text(encoding="utf-8")
@@ -539,15 +562,17 @@ def read_markdown_file(path: str | Path, errors: str = "replace") -> tuple[dict,
 def read_frontmatter_only(path: str | Path, errors: str = "replace") -> dict:
     """Reads only the YAML frontmatter without loading the entire file body into memory."""
     yaml_lines = []
+    closed = False
     with open(path, "r", encoding="utf-8", errors=errors) as handle:
         first_line = handle.readline()
-        if not first_line.startswith("---"):
+        if first_line.rstrip("\r\n") != "---":
             return {}
         for line in handle:
-            if line.startswith("---"):
+            if line.rstrip("\r\n") == "---":
+                closed = True
                 break
             yaml_lines.append(line)
-    if not yaml_lines:
+    if not closed or not yaml_lines:
         return {}
     try:
         frontmatter = load_yaml("".join(yaml_lines)) or {}
@@ -641,7 +666,8 @@ def atomic_write_text(
         raise ValueError(f"Unsupported validation_mode: {validation_mode}")
     
     # NEW: Trigger Defense Hook for wiki markdown files
-    if path.name.endswith(".md") and "wiki" in path.parts:
+    resolved_target = path.resolve()
+    if resolved_target.suffix.lower() == ".md" and any(part.lower() == "wiki" for part in resolved_target.parts[:-1]):
         try:
             frontmatter = pre_parsed_frontmatter if pre_parsed_frontmatter is not None else split_frontmatter(content)[0]
             # Existence is read before the write, which is the only moment it answers "is this

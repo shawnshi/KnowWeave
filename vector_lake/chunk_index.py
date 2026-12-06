@@ -67,7 +67,7 @@ def split_document(page_key: str, content: str, chunk_chars: int = 2000, overlap
     for part, (start, heading) in enumerate(boundaries):
         end = boundaries[part + 1][0] if part + 1 < len(boundaries) else len(lines)
         text = ''.join(lines[start:end])
-        newlines = [m.end() - 1 for m in re.finditer(r'\r\n|\r|\n', text)]
+        newlines = [m.end() - 1 for m in re.finditer(r'\r\n|\r|\n|\x0b|\x0c|\x1c|\x1d|\x1e|\x85|\u2028|\u2029', text)]
         position = 0
         while position < len(text):
             stop = min(len(text), position + chunk_chars)

@@ -2,6 +2,7 @@ import hashlib
 import logging
 import os
 import re
+import threading
 import time
 
 from vector_lake import get_extension_root, provenance
@@ -31,6 +32,8 @@ log = logging.getLogger("vector-lake-tool-query")
 
 MAX_QUERY_CONTEXT_FILES = 50
 QUERY_CONTEXT_TTL_SECONDS = int(os.environ.get("VECTOR_LAKE_QUERY_CONTEXT_TTL", str(2 * 3600)))
+_PRUNE_LOCK = threading.Lock()
+_PRUNE_STATE: dict = {"at": 0.0, "writes": 0, "dir": None}
 
 
 def _prune_stale_query_contexts(tmp_dir) -> None:
@@ -38,7 +41,20 @@ def _prune_stale_query_contexts(tmp_dir) -> None:
 
     Prunes by age (default 2 hours) and caps total count (max 50 files, LRU eviction).
     """
-    cutoff = time.time() - QUERY_CONTEXT_TTL_SECONDS
+    now = time.time()
+    ttl = QUERY_CONTEXT_TTL_SECONDS
+    if ttl >= 60:
+        with _PRUNE_LOCK:
+            key = str(tmp_dir)
+            writes = _PRUNE_STATE["writes"] + 1
+            elapsed = now - _PRUNE_STATE["at"]
+            if _PRUNE_STATE["dir"] == key and elapsed < 60.0 and writes < 25:
+                _PRUNE_STATE["writes"] = writes
+                return
+            _PRUNE_STATE["dir"] = key
+            _PRUNE_STATE["at"] = now
+            _PRUNE_STATE["writes"] = 0
+    cutoff = now - ttl
     try:
         entries = sorted(
             tmp_dir.glob("query_context_*.md"),

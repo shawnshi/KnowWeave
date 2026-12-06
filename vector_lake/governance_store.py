@@ -19,6 +19,7 @@ from vector_lake.claim_extractor import extract_page_objects
 from vector_lake.db_store import (
     ensure_operational_memory_index_cheap,
     get_connection,
+    get_db_path,
     init_db,
     transaction,
 )
@@ -82,9 +83,17 @@ def get_purpose_vectors() -> dict:
             if path.exists():
                 try:
                     with open(path, "r", encoding="utf-8") as stream:
-                        _PURPOSE_VECTORS_CACHE = json.load(stream)
+                        raw_vectors = json.load(stream)
                 except Exception:
-                    _PURPOSE_VECTORS_CACHE = {"keywords": [], "weight_boost": 0.0}
+                    raw_vectors = {}
+                if not isinstance(raw_vectors, dict):
+                    raw_vectors = {}
+                raw_keywords = raw_vectors.get("keywords")
+                keywords = [str(k) for k in raw_keywords if isinstance(k, str) and k] if isinstance(raw_keywords, list) else []
+                _PURPOSE_VECTORS_CACHE = {
+                    "keywords": keywords,
+                    "weight_boost": _coerce_float(raw_vectors.get("weight_boost"), 0.0, 0.0, 1.0),
+                }
             else:
                 _PURPOSE_VECTORS_CACHE = {"keywords": [], "weight_boost": 0.0}
             _PURPOSE_VECTORS_MTIME = current_mtime
@@ -250,11 +259,17 @@ def _save_db_map(table_name: str, pk_col: str, data: dict, extra_cols: list = No
                     
                 params = [key]
                 for c_name, c_key, c_type in extra_cols:
-                    val = item.get(c_key)
+                    if isinstance(c_key, tuple):
+                        val = next((item.get(k) for k in c_key if item.get(k) is not None), None)
+                    else:
+                        val = item.get(c_key)
                     if c_type is float:
-                        params.append(float(val or 0.0))
+                        params.append(_float_or_zero(val))
                     elif c_type is int:
-                        params.append(int(val or 0))
+                        try:
+                            params.append(0 if isinstance(val, bool) else int(val or 0))
+                        except (TypeError, ValueError, OverflowError):
+                            params.append(0)
                     else:
                         params.append(str(val or ""))
                 params.append(new_json)
@@ -540,7 +555,7 @@ def save_memory_objects(data):
         ("memory_type", "memory_type", str), 
         ("score", "memory_score", float),
         ("status", "status", str),
-        ("ttl", "ttl", float)
+        ("ttl", ("ttl_days", "ttl"), float)
     ])
 
 
@@ -594,18 +609,44 @@ def canonical_page_version_from_content(filename: str, content: str) -> str:
     return _canonical_entity_rows_version(rows)
 
 
+_CANONICAL_VERSIONS_LOCK = threading.RLock()
+_CANONICAL_VERSIONS_CACHE: dict = {"stamp": None, "map": None}
+
+
 def canonical_page_versions(page_keys: set[str] | None = None) -> dict[str, str]:
     """Return deterministic version tokens for the current canonical page state."""
     init_db()
     requested = set(page_keys) if page_keys is not None else None
-    rows_by_page: dict[str, list[tuple[str, str]]] = {}
     if requested is not None and not requested:
         return {}
+    conn = get_connection()
+    stamp = None
+    try:
+        readonly = (not conn.in_transaction) or bool(conn.execute("PRAGMA query_only").fetchone()[0])
+        if readonly:
+            stamp = (
+                str(get_db_path()),
+                int(conn.execute("PRAGMA data_version").fetchone()[0]),
+                int(conn.total_changes),
+                int(conn.execute("PRAGMA schema_version").fetchone()[0]),
+            )
+    except sqlite3.Error:
+        stamp = None
+
+    if stamp is not None:
+        with _CANONICAL_VERSIONS_LOCK:
+            if _CANONICAL_VERSIONS_CACHE.get("stamp") == stamp and _CANONICAL_VERSIONS_CACHE.get("map") is not None:
+                cached = _CANONICAL_VERSIONS_CACHE["map"]
+                if requested is None:
+                    return dict(cached)
+                return {k: cached[k] for k in requested if k in cached}
+
+    rows_by_page: dict[str, list[tuple[str, str]]] = {}
     if requested is None:
-        rows = get_connection().execute("SELECT entity_id, data_json FROM entities ORDER BY entity_id").fetchall()
+        rows = conn.execute("SELECT entity_id, data_json FROM entities ORDER BY entity_id").fetchall()
     else:
         placeholders = ",".join("?" for _ in requested)
-        rows = get_connection().execute(
+        rows = conn.execute(
             f"SELECT entity_id, data_json FROM entities WHERE f_page_key IN ({placeholders}) ORDER BY entity_id",
             tuple(sorted(requested)),
         ).fetchall()
@@ -619,23 +660,31 @@ def canonical_page_versions(page_keys: set[str] | None = None) -> dict[str, str]
             continue
         rows_by_page.setdefault(page_key, []).append((str(row["entity_id"]), raw))
 
-    return {
+    result = {
         page_key: _canonical_entity_rows_version(page_rows)
         for page_key, page_rows in rows_by_page.items()
     }
+    if stamp is not None and requested is None:
+        with _CANONICAL_VERSIONS_LOCK:
+            _CANONICAL_VERSIONS_CACHE["stamp"] = stamp
+            _CANONICAL_VERSIONS_CACHE["map"] = dict(result)
+    return result
 
 def _float_or_zero(value) -> float:
-    """``float(value)``, or ``0.0`` when the value is not a number.
+    """``float(value)``, or ``0.0`` when the value is not a finite number.
 
     The two entity writers have to agree on this, and the rest of the tree already treats an
     unparseable ttl as absent (``indexer``, ``tool_lint`` read it defensively).  The batch path
     converts ``ttl`` inside the change-set transaction, so an exception there would roll back a whole
     batch over one bad frontmatter value; accepting numeric strings keeps ``ttl: "180"`` working.
     """
+    if isinstance(value, bool):
+        return 0.0
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return 0.0
+    return parsed if math.isfinite(parsed) else 0.0
 
 
 def upsert_entity(entity_id: str, data: dict):
@@ -803,35 +852,53 @@ def _refresh_operational_memory_delta(old_claim_ids: set[str], proposed_claims: 
         if memory.get("memory_type") != "fact":
             impacted_keys.add((memory.get("memory_type"), memory.get("memory_key")))
 
-    peer_rows = []
-    if related_claim_ids:
-        peer_rows.extend(
-            conn.execute(
-                "SELECT data_json FROM operational_memory "
-                "WHERE f_source_claim_id IN (SELECT value FROM json_each(?))",
-                (_json_id_list(related_claim_ids),),
-            ).fetchall()
-        )
-    if related_claim_ids:
+    peer_by_id: dict[str, dict] = {}
+    queried_claims: set[str] = set()
+    frontier_claims = set(related_claim_ids)
+    # Transitive closure (up to 4 hops) over contradiction/supersession graphs so chained peers
+    # re-evaluate consistently when an upstream node changes or loses validity.
+    for _ in range(4):
+        batch = sorted(frontier_claims - queried_claims)
+        if not batch:
+            break
+        queried_claims.update(batch)
+        next_claims: set[str] = set()
+        batch_json = _json_id_list(batch)
+        fetched_rows = conn.execute(
+            "SELECT data_json FROM operational_memory "
+            "WHERE f_source_claim_id IN (SELECT value FROM json_each(?))",
+            (batch_json,),
+        ).fetchall()
         for field in ("supersedes_claim_ids", "contradicts_claim_ids"):
-            peer_rows.extend(conn.execute(
+            fetched_rows.extend(conn.execute(
                 "SELECT DISTINCT m.data_json FROM operational_memory m, "
                 f"json_each(m.data_json, '$.{field}') r "
                 "WHERE r.value IN (SELECT value FROM json_each(?))",
-                (_json_id_list(related_claim_ids),),
+                (batch_json,),
             ).fetchall())
+        for row in fetched_rows:
+            memory = json.loads(row["data_json"])
+            mid = memory["memory_id"]
+            if mid not in peer_by_id:
+                peer_by_id[mid] = memory
+                if memory.get("source_claim_id"):
+                    next_claims.add(memory["source_claim_id"])
+                next_claims.update(memory.get("contradicts_claim_ids", []))
+                next_claims.update(memory.get("supersedes_claim_ids", []))
+                if memory.get("memory_type") != "fact":
+                    impacted_keys.add((memory.get("memory_type"), memory.get("memory_key")))
+        frontier_claims = next_claims - queried_claims
     for memory_type, memory_key in sorted(impacted_keys):
-        peer_rows.extend(
-            conn.execute(
-                "SELECT data_json FROM operational_memory "
-                "WHERE memory_type = ? AND f_memory_key = ?",
-                (memory_type, memory_key),
-            ).fetchall()
-        )
+        for row in conn.execute(
+            "SELECT data_json FROM operational_memory "
+            "WHERE memory_type = ? AND f_memory_key = ?",
+            (memory_type, memory_key),
+        ).fetchall():
+            memory = json.loads(row["data_json"])
+            peer_by_id.setdefault(memory["memory_id"], memory)
 
     peer_store = _default_map_store("memory_id")
-    for row in peer_rows:
-        memory = json.loads(row["data_json"])
+    for memory in peer_by_id.values():
         if (memory.get("conflict_resolution") or {}).get("state") == "superseded":
             memory = _current_memory(memory, restore_supersession=True)
         peer_store["items"][memory["memory_id"]] = memory
@@ -896,9 +963,14 @@ def _stable_id(prefix: str, value: str) -> str:
 
 
 def _coerce_float(value, default: float, minimum: float = 0.0, maximum: float = 1.0) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
+        number = default
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = default
+    if not math.isfinite(number):
         number = default
     return max(minimum, min(maximum, number))
 
@@ -907,7 +979,7 @@ def _parse_dt(value):
     if not value:
         return None
     try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -994,11 +1066,17 @@ def _freshness_score(record: dict, now=None) -> float:
         return 0.55
 
     age_days = max(0, (now - updated_at).days)
-    ttl_days = record.get("ttl_days") or MEMORY_TTL_DAYS.get(record.get("memory_type", "fact"), 365)
-    try:
-        ttl_days = max(1.0, float(ttl_days))
-    except (TypeError, ValueError):
-        ttl_days = MEMORY_TTL_DAYS.get(record.get("memory_type", "fact"), 365)
+    default_ttl = float(MEMORY_TTL_DAYS.get(record.get("memory_type", "fact"), 365))
+    raw_ttl = record.get("ttl_days")
+    if raw_ttl is None or isinstance(raw_ttl, bool):
+        ttl_days = default_ttl
+    else:
+        try:
+            parsed_ttl = float(raw_ttl)
+            ttl_days = parsed_ttl if math.isfinite(parsed_ttl) and parsed_ttl > 0 else default_ttl
+        except (TypeError, ValueError):
+            ttl_days = default_ttl
+    ttl_days = max(1.0, ttl_days)
     return round(0.5 ** (age_days / ttl_days), 4)
 
 
@@ -1013,7 +1091,9 @@ def _memory_now():
     return state.scoring_now
 
 
-def _current_memory(memory: dict, now=None, *, restore_supersession=False) -> dict:
+def _current_memory(
+    memory: dict, now=None, *, restore_supersession=False, _purpose_vectors=None
+) -> dict:
     """Derive query-time base validity; supersession is a separate overlay.
 
     Minimal legacy memory fixtures may have only a stored score/state. Preserve
@@ -1049,15 +1129,21 @@ def _current_memory(memory: dict, now=None, *, restore_supersession=False) -> di
         live_bases = []
         for basis in item["supersession_bases"]:
             rule = basis.get("basis_rule") or (item.get("conflict_resolution") or {}).get("rule", "")
+            is_explicit_contradiction = str(rule).startswith("explicit-contradiction:")
             allowed = {"active", "expiring-soon"}
-            if rule.startswith("explicit-contradiction:"):
+            if is_explicit_contradiction:
                 allowed.add("conflicted")
             current = _current_memory(basis, now, restore_supersession=True)
             if current["validity_state"] in allowed:
-                live_bases.append(current)
+                live_bases.append((current, is_explicit_contradiction))
         holds = bool(live_bases)
         if holds:
-            winner = max(live_bases, key=lambda basis: _rank_memory_for_conflict(basis, explicit_contradiction=True))
+            winner, _ = max(
+                live_bases,
+                key=lambda entry: _rank_memory_for_conflict(
+                    entry[0], explicit_contradiction=entry[1]
+                ),
+            )
             if winner.get("memory_id"):
                 item["superseded_by"] = winner["memory_id"]
             if item.get("conflict_resolution"):
@@ -1072,7 +1158,7 @@ def _current_memory(memory: dict, now=None, *, restore_supersession=False) -> di
         item.pop("conflict_resolution", None)
         item.pop("supersession_bases", None)
     if "confidence" in item or item["validity_state"] != state:
-        item.update(score_memory_object(item, now=now))
+        item.update(score_memory_object(item, now=now, _purpose_vectors=_purpose_vectors))
     return item
 
 
@@ -1102,25 +1188,36 @@ def _query_memory_functions(conn, now):
     conn.create_function('memory_current_score', 1, lambda raw: evaluate(raw)[1], deterministic=True)
 
 
-def score_memory_object(memory: dict, now=None) -> dict:
+def score_memory_object(memory: dict, now=None, *, _purpose_vectors: dict | None = None) -> dict:
     confidence_score = _coerce_float(memory.get("confidence"), 0.72)
     authority_score = _coerce_float(memory.get("authority_score"), 0.65)
-    importance_score = _coerce_float(memory.get("importance_score"), 0.55)
-    
-    purpose_vectors = get_purpose_vectors()
+    raw_base_importance = memory.get("base_importance_score")
+    base_importance = _coerce_float(
+        raw_base_importance if raw_base_importance is not None else memory.get("importance_score"),
+        0.55,
+    )
+
+    purpose_vectors = _purpose_vectors if _purpose_vectors is not None else get_purpose_vectors()
     intent_weight = 0.0
     if purpose_vectors.get("keywords"):
         text = (memory.get("text") or "").lower()
         key = (memory.get("memory_key") or "").lower()
         for kw in purpose_vectors["keywords"]:
-            if kw.lower() in text or kw.lower() in key:
-                intent_weight = float(purpose_vectors.get("weight_boost", 0.20))
+            if isinstance(kw, str) and kw and (kw.lower() in text or kw.lower() in key):
+                intent_weight = _coerce_float(purpose_vectors.get("weight_boost"), 0.20, 0.0, 1.0)
                 break
-                
-    importance_score = min(1.0, importance_score + intent_weight)
-    
+
+    importance_score = max(0.0, min(1.0, base_importance + intent_weight))
+
     freshness_score = _freshness_score(memory, now=now or _memory_now())
-    reinforcement_count = int(memory.get("reinforcement_count") or 0)
+    raw_reinforcement = memory.get("reinforcement_count")
+    if isinstance(raw_reinforcement, bool) or raw_reinforcement is None:
+        reinforcement_count = 0
+    else:
+        try:
+            reinforcement_count = int(raw_reinforcement)
+        except (TypeError, ValueError, OverflowError):
+            reinforcement_count = 0
     reinforcement_score = min(1.0, math.log1p(max(0, reinforcement_count)) / math.log(8))
     validity_factor = VALIDITY_FACTORS.get(str(memory.get("validity_state", "active")).lower(), 0.5)
     memory_score = (
@@ -1134,6 +1231,7 @@ def score_memory_object(memory: dict, now=None) -> dict:
         "confidence_score": round(confidence_score, 4),
         "freshness_score": round(freshness_score, 4),
         "authority_score": round(authority_score, 4),
+        "base_importance_score": round(base_importance, 4),
         "importance_score": round(importance_score, 4),
         "reinforcement_score": round(reinforcement_score, 4),
         "validity_factor": round(validity_factor, 4),
@@ -1158,18 +1256,36 @@ def _memory_object_from_claim(claim: dict) -> dict:
     source_page = str(claim.get("source_page") or "").strip()
     is_controlled = source_page in _CONTROLLED_MEMORY_PAGES
     raw_confidence = claim.get("confidence")
-    confidence = 0.72 if raw_confidence is None else raw_confidence
+    confidence = 0.72 if raw_confidence is None else _coerce_float(raw_confidence, 0.72)
     raw_authority = claim.get("authority_score")
     if raw_authority is None:
         authority = 0.95 if is_controlled else (0.72 if source_ids else 0.48)
     else:
-        authority = float(raw_authority)
+        authority = _coerce_float(raw_authority, 0.48)
     if source_page and not is_controlled and claim.get("evidence_support") != "verified":
         authority = min(authority, 0.80)
     raw_importance = claim.get("importance_score")
-    importance = 0.55 if raw_importance is None else raw_importance
+    importance = 0.55 if raw_importance is None else _coerce_float(raw_importance, 0.55)
     raw_reinforcement = claim.get("reinforcement_count")
-    reinforcement = len(evidence_ids) if raw_reinforcement is None else raw_reinforcement
+    if raw_reinforcement is None:
+        reinforcement = len(evidence_ids)
+    elif isinstance(raw_reinforcement, bool):
+        reinforcement = 0
+    else:
+        try:
+            reinforcement = max(0, int(raw_reinforcement))
+        except (TypeError, ValueError, OverflowError):
+            reinforcement = 0
+    default_ttl = float(MEMORY_TTL_DAYS.get(memory_type, 365))
+    raw_ttl = claim.get("ttl_days")
+    if raw_ttl is None or isinstance(raw_ttl, bool):
+        ttl_days = default_ttl
+    else:
+        try:
+            parsed_ttl = float(raw_ttl)
+            ttl_days = parsed_ttl if math.isfinite(parsed_ttl) and parsed_ttl > 0 else default_ttl
+        except (TypeError, ValueError):
+            ttl_days = default_ttl
     memory = {
         "memory_id": memory_id,
         "memory_type": memory_type,
@@ -1198,9 +1314,10 @@ def _memory_object_from_claim(claim: dict) -> dict:
         "updated_at": claim.get("updated_at"),
         "confidence": confidence,
         "authority_score": authority,
+        "base_importance_score": importance,
         "importance_score": importance,
         "reinforcement_count": reinforcement,
-        "ttl_days": claim.get("ttl_days") or MEMORY_TTL_DAYS.get(memory_type, 365),
+        "ttl_days": ttl_days,
         "contradicts_claim_ids": list(claim.get("contradicts", [])),
         "supersedes_claim_ids": list(claim.get("supersedes", claim.get("supersedes_claim_ids", []))),
         "revision_of": claim.get("revision_of"),
@@ -1266,7 +1383,11 @@ def _resolve_memory_conflicts(store: dict) -> dict:
     memory_ids = {memory.get("memory_id") for memory in items.values()}
     for memory in items.values():
         resolution = memory.get("conflict_resolution", {})
-        typed = resolution.get("rule") == f"{memory.get('memory_type')}:newer-authority-confidence" or resolution.get("rule", "").startswith("explicit-supersession:")
+        rule = str(resolution.get("rule", "") or "")
+        typed = (
+            rule == f"{memory.get('memory_type')}:newer-authority-confidence"
+            or rule.startswith(("explicit-supersession:", "explicit-contradiction:"))
+        )
         orphaned = memory.get("validity_state") == "superseded" and memory.get("superseded_by") not in memory_ids
         refreshed = _current_memory(memory, now, restore_supersession=typed or orphaned)
         memory.clear()
@@ -1278,19 +1399,49 @@ def _resolve_memory_conflicts(store: dict) -> dict:
     }
     conflict_events = []
 
-    for memory in list(items.values()):
+    # Precompute immutable pre-conflict snapshots and symmetry-preserving ranks so asymmetric
+    # contradiction declarations and order of iteration cannot skew winner/tie outcomes.
+    base_snapshots = {
+        memory["memory_id"]: _current_memory(memory, now, restore_supersession=True)
+        for memory in items.values()
+        if memory.get("memory_id")
+    }
+    base_ranks = {
+        mid: (
+            _coerce_float(base.get("authority_score"), 0.0),
+            _coerce_float(base.get("confidence_score"), 0.0),
+            _dt_rank(base.get("updated_at")),
+        )
+        for mid, base in base_snapshots.items()
+    }
+    seen_contradiction_pairs: set[tuple[str, str]] = set()
+    for memory in [items[k] for k in sorted(items)]:
         for right_claim_id in memory.get("contradicts_claim_ids", []):
             other = by_claim_id.get(right_claim_id)
             if not other or other["memory_id"] == memory["memory_id"]:
                 continue
-            left_base = _current_memory(memory, now, restore_supersession=True)
-            right_base = _current_memory(other, now, restore_supersession=True)
+            pair_key = tuple(sorted((memory["memory_id"], other["memory_id"])))
+            if pair_key in seen_contradiction_pairs:
+                continue
+            seen_contradiction_pairs.add(pair_key)
+            if memory.get("validity_state") == "superseded" or other.get("validity_state") == "superseded":
+                continue
+            left_base = base_snapshots[memory["memory_id"]] if memory["memory_id"] in base_snapshots else _current_memory(memory, now, restore_supersession=True)
+            right_base = base_snapshots[other["memory_id"]] if other["memory_id"] in base_snapshots else _current_memory(other, now, restore_supersession=True)
             if any(base["validity_state"] not in {"active", "expiring-soon", "conflicted"} for base in (left_base, right_base)):
                 continue
             if any("evidence_ids" in base and (base.get("evidence_support") != "verified" or not (set(base.get("verified_evidence_ids", [])) & set(base["evidence_ids"]))) for base in (left_base, right_base)):
                 continue
-            left_rank = _rank_memory_for_conflict(memory, explicit_contradiction=True)
-            right_rank = _rank_memory_for_conflict(other, explicit_contradiction=True)
+            left_rank = base_ranks.get(memory["memory_id"], (
+                _coerce_float(left_base.get("authority_score"), 0.0),
+                _coerce_float(left_base.get("confidence_score"), 0.0),
+                _dt_rank(left_base.get("updated_at")),
+            ))
+            right_rank = base_ranks.get(other["memory_id"], (
+                _coerce_float(right_base.get("authority_score"), 0.0),
+                _coerce_float(right_base.get("confidence_score"), 0.0),
+                _dt_rank(right_base.get("updated_at")),
+            ))
             if left_rank == right_rank:
                 memory["validity_state"] = "conflicted"
                 other["validity_state"] = "conflicted"
@@ -1307,7 +1458,9 @@ def _resolve_memory_conflicts(store: dict) -> dict:
 
     explicit_candidates = {}
     for memory in items.values():
-        base = _current_memory(memory, now, restore_supersession=True)
+        if memory.get("validity_state") == "superseded":
+            continue
+        base = base_snapshots.get(memory["memory_id"]) or _current_memory(memory, now, restore_supersession=True)
         eligible = base["validity_state"] in {"active", "expiring-soon"}
         starts = _parse_dt(base.get("valid_from"))
         pending = base["validity_state"] == "not-yet-valid" and starts and _current_memory(base, starts, restore_supersession=True)["validity_state"] in {"active", "expiring-soon"}
@@ -1328,7 +1481,14 @@ def _resolve_memory_conflicts(store: dict) -> dict:
                 explicit_candidates.setdefault(target, []).append(base)
     for target, candidates in explicit_candidates.items():
         current = [item for item in candidates if item["validity_state"] in {"active", "expiring-soon"}]
-        winner = max(current or candidates, key=lambda item: _rank_memory_for_conflict(item, explicit_contradiction=True))
+        pool = current or candidates
+        winner = min(
+            pool,
+            key=lambda item: (
+                tuple(-x for x in _rank_memory_for_conflict(item, explicit_contradiction=True)),
+                str(item.get("memory_id", "")),
+            ),
+        )
         loser = by_claim_id[target]
         _mark_superseded(loser, winner, "explicit-supersession:validated")
         loser["supersession_bases"] = _merge_supersession_bases(
@@ -1353,7 +1513,13 @@ def _resolve_memory_conflicts(store: dict) -> dict:
         eligible = [item for item in candidates if item["validity_state"] in {"active", "expiring-soon"}]
         if not eligible:
             continue
-        ordered = sorted(eligible, key=_rank_memory_for_conflict, reverse=True)
+        ordered = sorted(
+            eligible,
+            key=lambda item: (
+                tuple(-x for x in _rank_memory_for_conflict(item)),
+                str(item.get("memory_id", "")),
+            ),
+        )
         winner = ordered[0]
         winner["conflict_resolution"] = {
             "state": "winner",
@@ -1458,12 +1624,9 @@ HIDDEN_MEMORY_STATES = frozenset({"archived", "expired", "superseded", "not-yet-
 
 
 def _memory_score_value(value) -> float:
-    """Coerce a stored ``memory_score`` to a sortable float.
-
-    ``None`` must not reach the sort key: the previous inline
-    ``memory.get("memory_score", 0)`` returns ``None`` for an explicitly null
-    field and then raised ``TypeError`` inside ``list.sort``.
-    """
+    """Coerce a stored ``memory_score`` to float while preserving NaN/Inf for explicit rejection."""
+    if isinstance(value, bool):
+        return 0.0
     try:
         return float(value)
     except (TypeError, ValueError):
@@ -1531,6 +1694,14 @@ def _aggregate_memory_display(memories, top_k):
     return groups[:top_k]
 
 
+def _fast_copy_json(value):
+    if isinstance(value, dict):
+        return {k: _fast_copy_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_fast_copy_json(v) for v in value]
+    return value
+
+
 def score_memory_items(
     memories,
     terms: list[str],
@@ -1540,6 +1711,8 @@ def score_memory_items(
     df: dict[str, int] | None = None,
     total: int | None = None,
     now=None,
+    *,
+    _precomputed_current: bool = False,
 ) -> list[dict]:
     """Rank an already-loaded memory collection by relevance, then memory score.
 
@@ -1547,17 +1720,26 @@ def score_memory_items(
     the active and the history-inclusive view (the Memory Packet) scores one
     loaded collection twice instead of loading the whole store twice.
     """
+    from vector_lake.memory_gram_index import idf_weight
+
     now = now or _memory_now()
+    purpose_vectors = None if _precomputed_current else get_purpose_vectors()
+    idf_weights = (
+        {term: idf_weight(df.get(term, 0), total or 0) for term in terms}
+        if (terms and df)
+        else None
+    )
     ranked = []
     for memory in memories:
-        memory = _current_memory(memory, now)
+        if not _precomputed_current:
+            memory = _current_memory(memory, now, _purpose_vectors=purpose_vectors)
         memory_type = str(memory.get("memory_type", "fact")).lower()
         if allowed_types and memory_type not in allowed_types:
             continue
         state = str(memory.get("validity_state", "active")).lower()
         if not include_history and state in HIDDEN_MEMORY_STATES:
             continue
-        relevance = _memory_relevance(memory, terms, df, total)
+        relevance = _memory_relevance(memory, terms, df, total, idf_weights=idf_weights)
         if relevance <= 0 and terms:
             continue
         # ``memory_score`` is a stored per-record value, not a query signal, so it breaks ties
@@ -1583,7 +1765,7 @@ def score_memory_items(
 
     results = []
     for score, memory_score, dt_rank, memory_id, memory in ranked[:top_k]:
-        item = copy.deepcopy(memory)
+        item = _fast_copy_json(memory)
         item["retrieval_score"] = score
         results.append(item)
 
@@ -1628,6 +1810,8 @@ def _gram_memory_candidates(
     """
     from vector_lake import memory_gram_index
 
+    if any(ord(ch) > 127 and ch.lower() != ch.upper() for term in terms for ch in term):
+        return None
     if not memory_gram_index.ensure_memory_gram_index():
         return None
     conn = get_connection()
@@ -2066,6 +2250,8 @@ def gram_context(terms: list[str]) -> tuple | None:
         return None
     from vector_lake import memory_gram_index
 
+    if any(ord(ch) > 127 and ch.lower() != ch.upper() for term in terms for ch in term):
+        return None
     if not memory_gram_index.ensure_memory_gram_index():
         return None
     conn = get_connection()
@@ -2774,18 +2960,18 @@ def _apply_change_sets_batch_unchecked(change_sets: list[dict]) -> list[dict]:
 
     conn = get_connection()
     old_entity_ids: set[str] = set()
+    old_entity_titles: dict[str, str] = {}
     old_claim_ids: set[str] = set()
     old_claim_rows = []
     if affected_page_keys:
         affected_page_params = tuple(sorted(affected_page_keys))
         placeholders = ",".join("?" for _ in affected_page_params)
-        old_entity_ids = {
-            row["entity_id"]
-            for row in conn.execute(
-                f"SELECT entity_id FROM entities WHERE f_page_key IN ({placeholders})",
-                affected_page_params,
-            )
-        }
+        for row in conn.execute(
+            f"SELECT entity_id, canonical_name FROM entities WHERE f_page_key IN ({placeholders})",
+            affected_page_params,
+        ):
+            old_entity_ids.add(row["entity_id"])
+            old_entity_titles[row["entity_id"]] = str(row["canonical_name"] or "")
         old_claim_rows = conn.execute(
             f"SELECT claim_id, claim_text, data_json, updated_at FROM claims "
             f"WHERE f_page_key IN ({placeholders})",
@@ -2845,9 +3031,51 @@ def _apply_change_sets_batch_unchecked(change_sets: list[dict]) -> list[dict]:
     _upsert_canonical_records("sources", "source_id", proposed_sources)
     _refresh_alias_delta(old_entity_ids, proposed_entities)
     _refresh_operational_memory_delta(old_claim_ids, proposed_claims)
-    from vector_lake.tool_timeline import sync_timeline_events_for_claim_delta
+    from vector_lake.tool_timeline import invalidate_timeline_parity_cache, sync_timeline_events_for_claim_delta
 
     sync_timeline_events_for_claim_delta(old_claim_rows, proposed_claims)
+    renamed_entities: dict[str, str] = {}
+    for entity in proposed_entities:
+        eid = entity["entity_id"]
+        new_title = str(entity.get("canonical_name") or entity.get("title") or entity.get("page_key") or eid)
+        if eid in old_entity_titles and old_entity_titles[eid] != new_title:
+            renamed_entities[eid] = new_title
+    if renamed_entities:
+        renamed_json = _json_id_list(renamed_entities.keys())
+        touched_claims = conn.execute(
+            "SELECT DISTINCT c.claim_id, c.claim_text, c.data_json, c.updated_at "
+            "FROM claims c, json_each(c.data_json, '$.subject_entity_ids') s "
+            "WHERE s.value IN (SELECT value FROM json_each(?)) "
+            "AND EXISTS (SELECT 1 FROM timeline_events te WHERE te.claim_id = c.claim_id)",
+            (renamed_json,),
+        ).fetchall()
+        if touched_claims:
+            all_subject_ids: set[str] = set()
+            parsed_subjects: list[tuple[str, list[str]]] = []
+            for row in touched_claims:
+                subjects = json.loads(row["data_json"]).get("subject_entity_ids") or []
+                if isinstance(subjects, str):
+                    subjects = [subjects]
+                subject_list = [str(item) for item in subjects]
+                all_subject_ids.update(subject_list)
+                parsed_subjects.append((str(row["claim_id"]), subject_list))
+            title_map = {}
+            if all_subject_ids:
+                for row in conn.execute(
+                    "SELECT entity_id, canonical_name FROM entities "
+                    "WHERE entity_id IN (SELECT value FROM json_each(?))",
+                    (_json_id_list(all_subject_ids),),
+                ):
+                    title_map[str(row["entity_id"])] = str(row["canonical_name"] or row["entity_id"])
+            title_map.update(renamed_entities)
+            conn.executemany(
+                "UPDATE timeline_events SET entity_title = ? WHERE claim_id = ?",
+                [
+                    (", ".join(str(title_map.get(sid) or sid) for sid in sids), cid)
+                    for cid, sids in parsed_subjects
+                ],
+            )
+            invalidate_timeline_parity_cache()
     save_graph_edges(proposed_edges)
     memory_count = conn.execute("SELECT COUNT(*) FROM operational_memory").fetchone()[0]
     for change_set in change_sets:

@@ -20,8 +20,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from vector_lake import db_store, governance_store as store, memory_gram_index, memory_ram_engine
-from vector_lake import page_index_projection as pip, retrieval_runtime as rt, scoped_retrieval_index as sri
-from vector_lake import tool_search, wiki_utils
+from vector_lake import page_index_projection as pip, page_ram_engine, retrieval_runtime as rt
+from vector_lake import runtime_health, scoped_retrieval_index as sri, tool_ingest, tool_search, tool_timeline, wiki_utils
 
 
 @contextmanager
@@ -41,11 +41,19 @@ def _hermetic_env():
         pip.reset_catalog_cache()
         pip._invalidate_adjacency()
         memory_ram_engine.clear()
+        page_ram_engine.clear()
+        rt.clear_source_cache()
+        tool_ingest.clear_ingest_caches()
+        tool_timeline.invalidate_timeline_parity_cache()
         try:
             yield mem
         finally:
             db_store.close_connection()
             memory_ram_engine.clear()
+            page_ram_engine.clear()
+            rt.clear_source_cache()
+            tool_ingest.clear_ingest_caches()
+            tool_timeline.invalidate_timeline_parity_cache()
             pip.reset_catalog_cache()
             pip._invalidate_adjacency()
             if prev_dir is None:
@@ -389,6 +397,254 @@ def _noop_ctx():
     yield
 
 
+def test_timeline_ram_index_parity_snapshot_and_monkeypatch():
+    with _hermetic_env() as mem:
+        db_store.init_db()
+        conn = db_store.get_connection()
+        with db_store.transaction():
+            conn.execute(
+                "INSERT INTO entities (entity_id, canonical_name, data_json) VALUES (?, ?, ?)",
+                ("Vendor_A", "医惠科技", json.dumps({"page_key": "Vendor_A"})),
+            )
+            c1 = {"claim_type": "timeline-event", "temporal_anchor": "2026-03-10", "action": "Release", "sentiment": "positive", "subject_entity_ids": ["Vendor_A"], "source_ids": ["Source_S1"]}
+            c2 = {"claim_type": "timeline-event", "temporal_anchor": "2026-01", "action": "Observation", "sentiment": "neutral", "subject_entity_ids": ["Vendor_A"], "source_ids": ["Source_S2"]}
+            conn.execute("INSERT INTO claims (claim_id, claim_text, status, data_json, updated_at) VALUES (?, ?, ?, ?, ?)", ("cl_1", "发布新一代HIS", "active", json.dumps(c1), "2026-03-11"))
+            conn.execute("INSERT INTO claims (claim_id, claim_text, status, data_json, updated_at) VALUES (?, ?, ?, ?, ?)", ("cl_2", "一月调研报告", "active", json.dumps(c2), "2026-02-01"))
+        tool_timeline.rebuild_timeline_events_from_claims(dry_run=False)
+        tool_timeline.invalidate_timeline_parity_cache()
+
+        ram_unscoped = tool_timeline.search_timeline_events(limit=10)
+        ram_entity = tool_timeline.search_timeline_events(entity_name="医惠", limit=10)
+        ram_action = tool_timeline.search_timeline_events(action="Release", limit=10)
+
+        core, _ = memory_ram_engine.load_native_core()
+        if core is not None and hasattr(core, "TimelineRamIndex"):
+            snap_file = mem / "wiki" / ".meta" / ".cache" / "timeline_ram_v1.bin"
+            assert snap_file.is_file()
+            # Corrupt snapshot must fall back cleanly and rebuild
+            snap_file.write_bytes(b"corrupted-snapshot")
+            tool_timeline.invalidate_timeline_parity_cache()
+            assert tool_timeline.search_timeline_events(limit=10) == ram_unscoped
+
+            # Unpatched parity must fail cleanly if canonical claims diverge while monkeypatching fingerprint
+            orig_fp = tool_timeline._timeline_claims_fingerprint
+            try:
+                tool_timeline.invalidate_timeline_parity_cache()
+                tool_timeline._timeline_claims_fingerprint = lambda _conn=None: "constant-fake-fp"
+                with db_store.transaction():
+                    conn.execute("DELETE FROM timeline_events WHERE claim_id = 'cl_1'")
+                degraded_out = tool_timeline.search_timeline_events(limit=10)
+                assert degraded_out.startswith("[DEGRADED]")
+                canonical_body = degraded_out.split("\n\n", 1)[1]
+                assert canonical_body == ram_unscoped
+                assert tool_timeline.search_timeline_events(entity_name="医惠", limit=10).split("\n\n", 1)[1] == ram_entity
+                assert tool_timeline.search_timeline_events(action="Release", limit=10).split("\n\n", 1)[1] == ram_action
+            finally:
+                tool_timeline._timeline_claims_fingerprint = orig_fp
+
+
+def test_memory_ram_snapshot_and_payload_cache_invalidation():
+    core, _ = memory_ram_engine.load_native_core()
+    if core is None or not hasattr(core.MemoryRamIndex, "load_snapshot"):
+        return
+    with _hermetic_env() as mem:
+        db_store.init_db()
+        conn = db_store.get_connection()
+        idx_path = mem / "wiki" / "index.json"
+        idx_path.write_text('{"nodes": {}, "weighted_edges": []}', encoding="utf-8")
+        with db_store.transaction():
+            _seed_page(conn, "Vendor_Win", "卫宁健康", domain="Medical_IT", cluster="his")
+            _seed_memory(conn, "m1", "卫宁健康 发布云HIS", "Vendor_Win.md", memory_type="fact")
+        assert memory_gram_index.rebuild_memory_gram_index().startswith("Rebuilt")
+
+        res1 = memory_ram_engine.search_memory_ram(conn, ["卫宁", "云his"], [(5, False, None)])
+        assert res1 is not None and [x["memory_id"] for x in res1[0]] == ["m1"]
+        snap_file = mem / "wiki" / ".meta" / ".cache" / "memory_ram_v1.bin"
+        assert snap_file.is_file()
+
+        # Reload from binary snapshot & verify corrupted snapshot recovery
+        memory_ram_engine.clear()
+        res2 = memory_ram_engine.search_memory_ram(conn, ["卫宁", "云his"], [(5, False, None)])
+        assert res2 is not None and [x["memory_id"] for x in res2[0]] == ["m1"]
+        snap_file.write_bytes(b"VLKB-bad-payload")
+        memory_ram_engine.clear()
+        res3 = memory_ram_engine.search_memory_ram(conn, ["卫宁", "云his"], [(5, False, None)])
+        assert res3 is not None and [x["memory_id"] for x in res3[0]] == ["m1"]
+
+        # Same-count in-place payload UPDATE must invalidate payload_cache
+        with db_store.transaction():
+            raw_updated = json.dumps({
+                "memory_id": "m1", "memory_type": "fact", "memory_key": "m1",
+                "text": "卫宁健康 发布云HIS V2升级版", "source_page": "Vendor_Win.md",
+                "validity_state": "active", "updated_at": "2026-12-05T00:00:00Z",
+                "confidence": 0.9, "authority_score": 0.8, "importance_score": 0.7,
+                "reinforcement_count": 2, "evidence_ids": ["ev_1"],
+            }, ensure_ascii=False)
+            conn.execute("UPDATE operational_memory SET data_json = ? WHERE memory_id = 'm1'", (raw_updated,))
+            conn.execute("DELETE FROM operational_memory_gram_dirty")
+        res4 = memory_ram_engine.search_memory_ram(conn, ["卫宁", "云his"], [(5, False, None)])
+        assert res4 is not None and "V2升级版" in res4[0][0]["text"]
+
+
+def test_page_ram_index_bm25_rescue_scope_and_snapshot():
+    core, _ = memory_ram_engine.load_native_core()
+    if core is None or not hasattr(core, "PageRamIndex"):
+        return
+    with _hermetic_env() as mem:
+        db_store.init_db()
+        conn = db_store.get_connection()
+        idx_path = mem / "wiki" / "index.json"
+        idx_path.write_text('{"nodes": {}, "weighted_edges": []}', encoding="utf-8")
+        st = idx_path.stat()
+        with db_store.transaction():
+            _seed_page(conn, "Concept_A", "电子病历评级", domain="Medical_IT", cluster="emr")
+            _seed_page(conn, "Concept_B", "DRG医保支付改革", domain="Medical_IT", cluster="drg")
+            _seed_page(conn, "Concept_Arch", "旧版病历归档", domain="Medical_IT", cluster="emr")
+            conn.execute("UPDATE page_index_nodes SET status = 'Archived' WHERE node_key = 'Concept_Arch'")
+            conn.execute(
+                "INSERT INTO wiki_search_index (node_key, title, summary, text) VALUES (?, ?, ?, ?)",
+                ("Concept_A", "电子 病历 评级", "分级 评价 标准", "电子 病历 系统 应用 水平 分级 评价 六级"),
+            )
+            conn.execute(
+                "INSERT INTO wiki_search_index (node_key, title, summary, text) VALUES (?, ?, ?, ?)",
+                ("Concept_B", "DRG 医保 支付 改革", "医保 基金", "DRG 支付 改革 病案 首页 电子"),
+            )
+            conn.execute(
+                "INSERT INTO wiki_search_index (node_key, title, summary, text) VALUES (?, ?, ?, ?)",
+                ("Concept_Arch", "旧版 病历 归档", "历史", "电子 病历 六级 历史"),
+            )
+            conn.execute(
+                "INSERT INTO wiki_search_index (node_key, title, summary, text) VALUES (?, ?, ?, ?)",
+                ("Unjoined_Orphan", "孤立 页面", "不在节点表", "电子 病历 分级"),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO page_index_state "
+                "(singleton, index_mtime, index_size, node_count, edge_count, updated_at) "
+                "VALUES (1, ?, ?, 3, 0, '2026-12-05T00:00:00Z')",
+                (st.st_mtime, st.st_size),
+            )
+
+        # Conjunction, rescue disjunction, scope join & history filter parity vs SQLite FTS5
+        for query, scope in [
+            ("电子 病历 分级", None),
+            ("电子 病历 分级", {"domain": "Medical_IT", "cluster": None, "include_history": False}),
+            ("不存在词 病案 首页", {"domain": "HIT", "cluster": "drg", "include_history": False}),
+            ("电子 病历", {"domain": None, "cluster": None, "include_history": True}),
+        ]:
+            with rt.request_scope(query, top_k=10):
+                rt.current().fts_scope = scope
+                ram_hits = tool_search._get_fts_search_results(query, limit=10)
+            orig_sp = page_ram_engine.search_pages
+            try:
+                page_ram_engine.search_pages = lambda *a, **kw: None
+                with rt.request_scope(query, top_k=10):
+                    rt.current().fts_scope = scope
+                    sql_hits = tool_search._get_fts_search_results(query, limit=10)
+            finally:
+                page_ram_engine.search_pages = orig_sp
+            assert [h["node_key"] for h in ram_hits] == [h["node_key"] for h in sql_hits], f"q={query!r}, scope={scope}"
+
+        snap_file = mem / "wiki" / ".meta" / ".cache" / "page_ram_v1.bin"
+        assert snap_file.is_file()
+        snap_file.write_bytes(b"corrupt")
+        page_ram_engine.clear()
+        assert [h["node_key"] for h in tool_search._get_fts_search_results("DRG 医保", limit=5)] == ["Concept_B"]
+
+
+def test_fast_evidence_excerpt_and_read_source_lru():
+    doc = (
+        "---\ntitle: 测试文档\ndate: 2026-12-05\n---\n"
+        "# 医院信息化\n"
+        "简介段落。\u2028"
+        "## 电子病历评级\r\n"
+        "这里详细阐述电子病历系统功能应用水平分级评价与临床数据中心要求。\n"
+        "## 风险分析\n"
+        "普通说明。\n"
+    )
+    core, _ = memory_ram_engine.load_native_core()
+    if core is not None and hasattr(core, "fast_evidence_excerpt"):
+        for q, lim in [("电子病历评级 临床数据", 80), ("风险", 40), ("nomatch", 50)]:
+            fast = core.fast_evidence_excerpt(doc, q, lim)
+            assert fast is not None
+            # Compare against pure-python path by bypassing HAVE_CORE temporarily
+            orig_have = tool_search.HAVE_CORE
+            try:
+                tool_search.HAVE_CORE = False
+                oracle = tool_search._relevant_excerpt(doc, q, lim)
+            finally:
+                tool_search.HAVE_CORE = orig_have
+            assert fast == oracle
+
+    with _hermetic_env() as mem:
+        wiki_dir = mem / "wiki"
+        sample = wiki_dir / "Source_ReadCache.md"
+        sample.write_text("# Title\nFirst version body\n", encoding="utf-8")
+        outside = mem.parent / "outside.md"
+        outside.write_text("secret", encoding="utf-8")
+
+        with rt.request_scope("test", top_k=5):
+            assert "First version" in rt.read_source(sample, root=wiki_dir)
+            before_hits = rt.counter_snapshot().get("source_cache_hit", 0)
+            assert "First version" in rt.read_source(sample, root=wiki_dir)
+            assert rt.counter_snapshot().get("source_cache_hit", 0) == before_hits + 1
+
+        # Modifying mtime/content invalidates immediately
+        st_old = sample.stat()
+        sample.write_text("# Title\nSecond version body updated\n", encoding="utf-8")
+        os.utime(sample, ns=(st_old.st_atime_ns, st_old.st_mtime_ns + 1_000_000))
+        with rt.request_scope("test", top_k=5):
+            assert "Second version" in rt.read_source(sample, root=wiki_dir)
+
+        # Containment check still rejects paths outside root even if previously cached elsewhere
+        with rt.request_scope("test", top_k=5):
+            try:
+                rt.read_source(outside, root=wiki_dir)
+                raise AssertionError("Expected ValueError for path outside root")
+            except ValueError:
+                pass
+
+
+def test_ingest_and_runtime_health_caches_invalidation():
+    with _hermetic_env() as mem:
+        db_store.init_db()
+        conn = db_store.get_connection()
+        idx_path = mem / "wiki" / "index.json"
+        idx_path.write_text('{"nodes": {}, "weighted_edges": []}', encoding="utf-8")
+        p1 = mem / "wiki" / "Source_One.md"
+        p1.write_text("---\nsources:\n  - raw/alpha.md\ncreated: 2026-12-01\n---\nBody\n", encoding="utf-8")
+
+        pub1 = tool_ingest.raw_publication_index()
+        assert "alpha" in pub1["declared_keys"]
+        p2 = mem / "wiki" / "Source_Two.md"
+        p2.write_text("---\nsources:\n  - raw/beta.md\ncreated: 2026-12-02\n---\nBody\n", encoding="utf-8")
+        pub2 = tool_ingest.raw_publication_index()
+        assert {"alpha", "beta"} <= pub2["declared_keys"]
+
+        with db_store.transaction():
+            conn.execute(
+                "INSERT INTO entities (entity_id, canonical_name, data_json) VALUES (?, ?, ?)",
+                ("e1", "Target", json.dumps({"page_key": "Concept_T", "v": 1})),
+            )
+        v1 = store.canonical_page_versions()
+        assert "Concept_T" in v1
+        with db_store.transaction():
+            conn.execute(
+                "UPDATE entities SET data_json = ? WHERE entity_id = 'e1'",
+                (json.dumps({"page_key": "Concept_T", "v": 2}),),
+            )
+        v2 = store.canonical_page_versions()
+        assert v2["Concept_T"] != v1["Concept_T"]
+
+        assert runtime_health.assess_runtime_health(write_gate_only=True)["hard_ok"] is True
+        with db_store.transaction():
+            conn.execute(
+                "INSERT INTO mutation_outbox (filename, mutation_type, status, idempotency_key, payload_text, created_at) "
+                "VALUES ('Source_Fail.md', 'update', 'failed', 'k_fail', 'body', '2026-12-05T00:00:00Z')"
+            )
+        bad = runtime_health.assess_runtime_health(write_gate_only=True)
+        assert bad["hard_ok"] is False and any(i.startswith("mutation_outbox_failed:") for i in bad["issues"])
+
+
 if __name__ == "__main__":
     test_name_matcher_parity_and_invalidation()
     print("PASS test_name_matcher_parity_and_invalidation")
@@ -396,4 +652,14 @@ if __name__ == "__main__":
     print("PASS test_memory_ram_engine_oracle_parity")
     test_ppr_index_multi_slot_lru_and_compat()
     print("PASS test_ppr_index_multi_slot_lru_and_compat")
+    test_timeline_ram_index_parity_snapshot_and_monkeypatch()
+    print("PASS test_timeline_ram_index_parity_snapshot_and_monkeypatch")
+    test_memory_ram_snapshot_and_payload_cache_invalidation()
+    print("PASS test_memory_ram_snapshot_and_payload_cache_invalidation")
+    test_page_ram_index_bm25_rescue_scope_and_snapshot()
+    print("PASS test_page_ram_index_bm25_rescue_scope_and_snapshot")
+    test_fast_evidence_excerpt_and_read_source_lru()
+    print("PASS test_fast_evidence_excerpt_and_read_source_lru")
+    test_ingest_and_runtime_health_caches_invalidation()
+    print("PASS test_ingest_and_runtime_health_caches_invalidation")
     print("ALL PERFORMANCE ENGINE TESTS PASSED")

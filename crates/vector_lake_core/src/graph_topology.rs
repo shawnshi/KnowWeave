@@ -30,9 +30,9 @@ fn zero_evidence_below_threshold(
     {
         return false;
     }
-    // Match the existing scorer's grouping and Rust rounding (not Python's).
+    // Match Python's round(bound, 3) half-to-even rounding.
     let bound = affinity * (multiplier * maximum);
-    bound.is_finite() && (bound * 1000.0).round() / 1000.0 < min_relevance
+    bound.is_finite() && (bound * 1000.0).round_ties_even() / 1000.0 < min_relevance
 }
 
 #[pyfunction]
@@ -83,15 +83,25 @@ pub fn fast_calculate_weighted_edges(
                 .unwrap_or_else(|| "concept".to_string())
                 .to_lowercase();
 
-            let links: Vec<String> = dict
+            let raw_links: Vec<String> = dict
                 .get_item("links")?
                 .and_then(|x| x.extract::<Vec<String>>().ok())
                 .unwrap_or_default();
+            let mut seen_links = HashSet::with_capacity(raw_links.len());
+            let links: Vec<String> = raw_links
+                .into_iter()
+                .filter(|item| seen_links.insert(item.clone()))
+                .collect();
 
-            let sources: Vec<String> = dict
+            let raw_sources: Vec<String> = dict
                 .get_item("sources")?
                 .and_then(|x| x.extract::<Vec<String>>().ok())
                 .unwrap_or_default();
+            let mut seen_sources = HashSet::with_capacity(raw_sources.len());
+            let sources: Vec<String> = raw_sources
+                .into_iter()
+                .filter(|item| seen_sources.insert(item.clone()))
+                .collect();
 
             let mut triples: HashMap<String, f64> = HashMap::new();
             if let Some(t_item) = dict.get_item("triples")? {
@@ -275,7 +285,7 @@ pub fn fast_calculate_weighted_edges(
             score += affinity;
 
             score *= node_a.multiplier * node_b.multiplier;
-            let relevance = (score * 1000.0).round() / 1000.0;
+            let relevance = (score * 1000.0).round_ties_even() / 1000.0;
 
             if relevance >= min_rel {
                 raw_edges.push((key_a.clone(), key_b.clone(), relevance));

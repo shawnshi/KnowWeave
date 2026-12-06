@@ -68,10 +68,17 @@ def projection_locks(filenames: Iterable[str]):
         _PROJECTION_LOCAL.pid = os.getpid()
     deadline = time.monotonic() + PROJECTION_LOCK_SECONDS
     seen_keys = set()
+    resolved_items: list[tuple[str, str]] = []
+    seen_filenames: set[str] = set()
+    for raw_name in filenames:
+        if raw_name in seen_filenames:
+            continue
+        seen_filenames.add(raw_name)
+        path = resolve_wiki_mutation_path(raw_name, validate_new_name=False)
+        key = os.path.normcase(str(path.resolve()))
+        resolved_items.append((key, raw_name))
     with ExitStack() as stack:
-        for filename in sorted(set(filenames)):
-            path = resolve_wiki_mutation_path(filename, validate_new_name=False)
-            key = os.path.normcase(str(path.resolve()))
+        for key, filename in sorted(resolved_items, key=lambda item: item[0]):
             if key in seen_keys:
                 raise ValueError("Mutation filenames alias the same physical wiki page")
             seen_keys.add(key)
@@ -105,6 +112,8 @@ def require_projection_intent(outbox_id: int, filename: str, mutation_type: str,
     expected = row["base_version"]
     if (expected is None and current) or (expected is not None and expected != current) or (mutation_type == "delete" and current):
         raise ProjectionVersionConflict("Outbox intent is unversioned or no longer matches canonical state; controlled re-enqueue required")
+    if expected is None and mutation_type == "update" and payload_text is not None:
+        raise ProjectionVersionConflict("Update intent must bind a canonical base_version")
     return row
 
 
@@ -286,6 +295,20 @@ def execute_mutation_batch(
             if mutation["mutation_type"] == "update":
                 check_placeholder_sources(mutation["frontmatter"].get("sources"), _previous_sources(mutation["filepath"]))
         with db_store.transaction():
+            if validation_mode != "schema" and os.environ.get("VECTOR_LAKE_OUTBOX_FAILURE_NONBLOCKING") != "1":
+                failed_rows = db_store.get_connection().execute(
+                    "SELECT DISTINCT filename FROM mutation_outbox WHERE status = 'failed'"
+                ).fetchall()
+                if failed_rows:
+                    mutated_targets = {str(mutation["filename"]) for mutation in prepared}
+                    if not mutated_targets or any((row[0] or "") not in mutated_targets for row in failed_rows):
+                        failed_count = db_store.get_connection().execute(
+                            "SELECT COUNT(*) FROM mutation_outbox WHERE status = 'failed'"
+                        ).fetchone()[0]
+                        raise RuntimeError(
+                            f"Runtime write health blocked canonical mutation ({validation_mode=}): "
+                            f"mutation_outbox_failed:{failed_count}"
+                        )
             if canonical_precondition is not None:
                 canonical_precondition()
             versioned = [mutation for mutation in prepared if mutation["has_expected_version"]]

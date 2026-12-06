@@ -1,19 +1,23 @@
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyBytes, PyTuple};
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
+use crate::bin_codec::{read_snapshot, write_snapshot, BinReader, BinWriter};
+
+const MEMORY_SNAP_VERSION: u32 = 1;
+
 const FIELD_WEIGHTS: [u32; 16] = [0, 4, 3, 7, 1, 5, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0];
 
 // Exact match to governance_store.VALIDITY_FACTORS:
 //  0: active -> 1.0
-//  1: provisional -> 0.85
-//  2: expiring-soon -> 0.85
-//  3: needs-review -> 0.72
-//  4: review-due -> 0.6
+//  1: provisional -> 0.58
+//  2: expiring-soon -> 0.82
+//  3: needs-review -> 0.62
+//  4: review-due -> 0.72
 //  5: unsupported -> 0.42
 //  6: conflicted -> 0.18
 //  7: superseded -> 0.08
@@ -22,7 +26,7 @@ const FIELD_WEIGHTS: [u32; 16] = [0, 4, 3, 7, 1, 5, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0
 // 10: not-yet-valid -> 0.0
 // 11: fallback -> 0.5
 const VALIDITY_FACTORS: [f64; 12] = [
-    1.0, 0.85, 0.85, 0.72, 0.6, 0.42, 0.18, 0.08, 0.0, 0.0, 0.0, 0.5,
+    1.0, 0.58, 0.82, 0.62, 0.72, 0.42, 0.18, 0.08, 0.0, 0.0, 0.0, 0.5,
 ];
 
 const FLAG_HAS_CONFIDENCE: u8 = 1 << 0;
@@ -80,7 +84,23 @@ fn parse_iso_utc_micros(raw: &str) -> Option<i64> {
     }
     let month: i64 = s.get(5..7)?.parse().ok()?;
     let day: i64 = s.get(8..10)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) || !(1..=9999).contains(&year) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
         return None;
     }
 
@@ -140,10 +160,16 @@ fn parse_iso_utc_micros(raw: &str) -> Option<i64> {
                 if rest.len() == 5 && rest.as_bytes()[2] == b':' {
                     let th: i64 = rest[0..2].parse().ok()?;
                     let tm: i64 = rest[3..5].parse().ok()?;
+                    if !(0..=23).contains(&th) || !(0..=59).contains(&tm) {
+                        return None;
+                    }
                     tz_offset_secs = sign * (th * 3600 + tm * 60);
                 } else if rest.len() == 4 {
                     let th: i64 = rest[0..2].parse().ok()?;
                     let tm: i64 = rest[2..4].parse().ok()?;
+                    if !(0..=23).contains(&th) || !(0..=59).contains(&tm) {
+                        return None;
+                    }
                     tz_offset_secs = sign * (th * 3600 + tm * 60);
                 } else {
                     return None;
@@ -231,8 +257,17 @@ struct RawMemoryPayload {
     supersession_bases: Option<serde_json::Value>,
 }
 
-fn json_as_f64(v: Option<&serde_json::Value>, default: f64) -> f64 {
+fn json_as_f64_preserve_nonfinite(v: Option<&serde_json::Value>, default: f64) -> f64 {
     match v {
+        Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(default),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<f64>().unwrap_or(default),
+        Some(serde_json::Value::Bool(_)) => 0.0,
+        _ => default,
+    }
+}
+
+fn json_as_f64(v: Option<&serde_json::Value>, default: f64) -> f64 {
+    let parsed = match v {
         Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(default),
         Some(serde_json::Value::String(s)) => s.parse::<f64>().unwrap_or(default),
         Some(serde_json::Value::Bool(b)) => {
@@ -243,7 +278,16 @@ fn json_as_f64(v: Option<&serde_json::Value>, default: f64) -> f64 {
             }
         }
         _ => default,
+    };
+    if parsed.is_finite() {
+        parsed
+    } else {
+        default
     }
+}
+
+fn json_as_unit_f64(v: Option<&serde_json::Value>, default: f64) -> f64 {
+    json_as_f64(v, default).clamp(0.0, 1.0)
 }
 
 fn json_as_i64(v: Option<&serde_json::Value>, default: i64) -> i64 {
@@ -302,7 +346,7 @@ fn infer_static_validity_code(p: &RawMemoryPayload, default_code: u8) -> u8 {
                     if matches!(tier.as_str(), "volatile" | "breaking" | "fast-changing") {
                         3 // needs-review
                     } else {
-                        let conf = json_as_f64(p.confidence.as_ref(), 0.0);
+                        let conf = json_as_unit_f64(p.confidence.as_ref(), 0.0);
                         if conf < 0.55 {
                             1 // provisional
                         } else {
@@ -469,6 +513,200 @@ struct MemoryRamData {
     byte_size: usize,
 }
 
+impl MemoryRamData {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(self.byte_size.min(64 * 1024 * 1024) + 65536);
+        w.write_u32(self.max_doc as u32);
+        w.write_u32(self.live_doc_count);
+        w.write_u64(self.byte_size as u64);
+
+        w.write_vec_u32(&self.postings_data);
+        w.write_u32(self.gram_ranges.len() as u32);
+        for (gram, &(off, len)) in &self.gram_ranges {
+            w.write_str(gram);
+            w.write_u32(off);
+            w.write_u32(len);
+        }
+
+        w.write_vec_u8(&self.present);
+        w.write_vec_str(&self.memory_ids);
+
+        w.write_vec_str(&self.type_names);
+        w.write_vec_u8(&self.type_id);
+
+        w.write_vec_str(&self.domain_names);
+        w.write_vec_u16(&self.domain_id);
+
+        w.write_vec_str(&self.cluster_names);
+        w.write_vec_u16(&self.cluster_id);
+
+        w.write_u32(self.source_page_lookup.len() as u32);
+        for (key, &val) in &self.source_page_lookup {
+            w.write_str(key);
+            w.write_u32(val);
+        }
+        w.write_vec_u32(&self.source_page_id);
+
+        w.write_u32(self.subject_lookup.len() as u32);
+        for (key, &val) in &self.subject_lookup {
+            w.write_str(key);
+            w.write_u32(val);
+        }
+        w.write_vec_u32(&self.subject_offsets);
+        w.write_vec_u32(&self.subject_ids);
+
+        w.write_vec_f64(&self.confidence);
+        w.write_vec_f64(&self.authority);
+        w.write_vec_f64(&self.base_importance);
+        w.write_vec_f64(&self.reinforcement);
+        w.write_vec_i64(&self.updated_us);
+        w.write_vec_f64(&self.ttl_days);
+        w.write_vec_f64(&self.updated_rank);
+        w.write_vec_u8(&self.validity_code);
+        w.write_vec_u8(&self.purpose_hit);
+        w.write_vec_f64(&self.stored_score);
+        w.write_vec_u8(&self.flags);
+        w.write_vec_u32(&self.dynamic_docs);
+
+        w.into_vec()
+    }
+
+    fn decode(raw: &[u8]) -> Option<Self> {
+        let mut r = BinReader::new(raw);
+        let max_doc = r.read_u32()? as usize;
+        let live_doc_count = r.read_u32()?;
+        let byte_size = r.read_u64()? as usize;
+
+        let postings_data = r.read_vec_u32()?;
+        let gram_n = r.read_u32()? as usize;
+        let mut gram_ranges = HashMap::with_capacity(gram_n);
+        for _ in 0..gram_n {
+            let k = r.read_str()?;
+            let off = r.read_u32()?;
+            let len = r.read_u32()?;
+            if (off as usize).saturating_add(len as usize) > postings_data.len() {
+                return None;
+            }
+            gram_ranges.insert(k, (off, len));
+        }
+
+        let present = r.read_vec_u8()?;
+        let memory_ids = r.read_vec_str()?;
+        let type_names = r.read_vec_str()?;
+        let type_id = r.read_vec_u8()?;
+        let domain_names = r.read_vec_str()?;
+        let domain_id = r.read_vec_u16()?;
+        let cluster_names = r.read_vec_str()?;
+        let cluster_id = r.read_vec_u16()?;
+
+        let mut type_lookup = HashMap::with_capacity(type_names.len());
+        for (i, s) in type_names.iter().enumerate() {
+            type_lookup.insert(s.clone(), i as u8);
+        }
+        let mut domain_lookup = HashMap::with_capacity(domain_names.len());
+        for (i, s) in domain_names.iter().enumerate() {
+            domain_lookup.insert(s.clone(), i as u16);
+        }
+        let mut cluster_lookup = HashMap::with_capacity(cluster_names.len());
+        for (i, s) in cluster_names.iter().enumerate() {
+            cluster_lookup.insert(s.clone(), i as u16);
+        }
+
+        let sp_n = r.read_u32()? as usize;
+        let mut source_page_lookup = HashMap::with_capacity(sp_n);
+        for _ in 0..sp_n {
+            let k = r.read_str()?;
+            let v = r.read_u32()?;
+            source_page_lookup.insert(k, v);
+        }
+        let source_page_id = r.read_vec_u32()?;
+
+        let subj_n = r.read_u32()? as usize;
+        let mut subject_lookup = HashMap::with_capacity(subj_n);
+        for _ in 0..subj_n {
+            let k = r.read_str()?;
+            let v = r.read_u32()?;
+            subject_lookup.insert(k, v);
+        }
+        let subject_offsets = r.read_vec_u32()?;
+        let subject_ids = r.read_vec_u32()?;
+
+        let confidence = r.read_vec_f64()?;
+        let authority = r.read_vec_f64()?;
+        let base_importance = r.read_vec_f64()?;
+        let reinforcement = r.read_vec_f64()?;
+        let updated_us = r.read_vec_i64()?;
+        let ttl_days = r.read_vec_f64()?;
+        let updated_rank = r.read_vec_f64()?;
+        let validity_code = r.read_vec_u8()?;
+        let purpose_hit = r.read_vec_u8()?;
+        let stored_score = r.read_vec_f64()?;
+        let flags = r.read_vec_u8()?;
+        let dynamic_docs = r.read_vec_u32()?;
+
+        if !r.finished() {
+            return None;
+        }
+        if present.len() != max_doc
+            || memory_ids.len() != max_doc
+            || type_id.len() != max_doc
+            || domain_id.len() != max_doc
+            || cluster_id.len() != max_doc
+            || source_page_id.len() != max_doc
+            || confidence.len() != max_doc
+            || authority.len() != max_doc
+            || base_importance.len() != max_doc
+            || reinforcement.len() != max_doc
+            || updated_us.len() != max_doc
+            || ttl_days.len() != max_doc
+            || updated_rank.len() != max_doc
+            || validity_code.len() != max_doc
+            || purpose_hit.len() != max_doc
+            || stored_score.len() != max_doc
+            || flags.len() != max_doc
+            || subject_offsets.len() != max_doc + 1
+        {
+            return None;
+        }
+
+        Some(Self {
+            max_doc,
+            live_doc_count,
+            postings_data,
+            gram_ranges,
+            present,
+            memory_ids,
+            type_names,
+            type_lookup,
+            type_id,
+            domain_names,
+            domain_lookup,
+            domain_id,
+            cluster_names,
+            cluster_lookup,
+            cluster_id,
+            source_page_lookup,
+            source_page_id,
+            subject_lookup,
+            subject_offsets,
+            subject_ids,
+            confidence,
+            authority,
+            base_importance,
+            reinforcement,
+            updated_us,
+            ttl_days,
+            updated_rank,
+            validity_code,
+            purpose_hit,
+            stored_score,
+            flags,
+            dynamic_docs,
+            byte_size,
+        })
+    }
+}
+
 #[pyclass]
 pub struct MemoryRamIndex {
     inner: Arc<MemoryRamData>,
@@ -516,6 +754,7 @@ pub struct MemoryRamIndexBuilder {
     live_doc_count: u32,
     dynamic_docs: Vec<u32>,
     finished: bool,
+    over_budget: bool,
 }
 
 #[pymethods]
@@ -523,15 +762,16 @@ impl MemoryRamIndexBuilder {
     #[new]
     pub fn new(max_doc: u32, max_bytes: usize, purpose_keywords: Vec<String>) -> Self {
         let len = (max_doc as usize).saturating_add(1);
-        let fixed_cols_bytes = len * (
-            1 // present
+        let row_bytes: usize = 1 // present
             + 24 // String header for memory_ids
             + 1 + 2 + 2 + 4 // type, domain, cluster, source_page
             + 8 * 7 // 7 f64 cols
             + 8 // updated_us
             + 1 + 1 + 1 // validity_code, purpose_hit, flags
-            + 4 // subject_offsets
-        );
+            + 4; // subject_offsets
+        let fixed_cols_bytes = len.checked_mul(row_bytes).unwrap_or(usize::MAX);
+        let over_budget = fixed_cols_bytes > max_bytes;
+        let alloc_len = if over_budget { 0 } else { len };
         let mut type_names = Vec::new();
         let mut type_lookup = HashMap::new();
         type_names.push(String::new());
@@ -548,7 +788,7 @@ impl MemoryRamIndexBuilder {
         cluster_lookup.insert(String::new(), 0);
 
         MemoryRamIndexBuilder {
-            max_doc: len,
+            max_doc: alloc_len,
             max_bytes,
             approx_bytes: fixed_cols_bytes,
             purpose_keywords: purpose_keywords
@@ -558,43 +798,44 @@ impl MemoryRamIndexBuilder {
                 .collect(),
             postings_data: Vec::new(),
             gram_ranges: HashMap::new(),
-            present: vec![0; len],
-            memory_ids: vec![String::new(); len],
+            present: vec![0; alloc_len],
+            memory_ids: vec![String::new(); alloc_len],
             type_names,
             type_lookup,
-            type_id: vec![0; len],
+            type_id: vec![0; alloc_len],
             domain_names,
             domain_lookup,
-            domain_id: vec![0; len],
+            domain_id: vec![0; alloc_len],
             cluster_names,
             cluster_lookup,
-            cluster_id: vec![0; len],
+            cluster_id: vec![0; alloc_len],
             source_page_lookup: HashMap::new(),
             source_page_next: 1,
-            source_page_id: vec![0; len],
+            source_page_id: vec![0; alloc_len],
             subject_lookup: HashMap::new(),
             subject_next: 1,
-            doc_subjects: vec![Vec::new(); len],
-            confidence: vec![0.0; len],
-            authority: vec![0.0; len],
-            base_importance: vec![0.0; len],
-            reinforcement: vec![0.0; len],
-            updated_us: vec![i64::MIN; len],
-            ttl_days: vec![365.0; len],
-            updated_rank: vec![0.0; len],
-            validity_code: vec![0; len],
-            purpose_hit: vec![0; len],
-            stored_score: vec![0.0; len],
-            flags: vec![0; len],
+            doc_subjects: vec![Vec::new(); alloc_len],
+            confidence: vec![0.0; alloc_len],
+            authority: vec![0.0; alloc_len],
+            base_importance: vec![0.0; alloc_len],
+            reinforcement: vec![0.0; alloc_len],
+            updated_us: vec![i64::MIN; alloc_len],
+            ttl_days: vec![365.0; alloc_len],
+            updated_rank: vec![0.0; alloc_len],
+            validity_code: vec![0; alloc_len],
+            purpose_hit: vec![0; alloc_len],
+            stored_score: vec![0.0; alloc_len],
+            flags: vec![0; alloc_len],
             live_doc_count: 0,
             dynamic_docs: Vec::new(),
             finished: false,
+            over_budget,
         }
     }
 
     pub fn add_grams(&mut self, py: Python<'_>, rows: Vec<(String, Vec<u8>)>) -> bool {
         py.detach(|| {
-            if self.approx_bytes > self.max_bytes {
+            if self.over_budget || self.approx_bytes > self.max_bytes {
                 return false;
             }
             for (gram, blob) in rows {
@@ -628,40 +869,69 @@ impl MemoryRamIndexBuilder {
         py: Python<'_>,
         rows: Vec<(u32, String, String, String, String, f64, Vec<u8>)>,
     ) -> PyResult<bool> {
+        if self.over_budget || self.approx_bytes > self.max_bytes {
+            return Ok(false);
+        }
         let keywords = self.purpose_keywords.clone();
-        let parsed: Vec<ParsedDoc> = py.detach(|| {
+        let parsed: Result<Vec<ParsedDoc>, ()> = py.detach(|| {
             rows.into_par_iter()
-                .filter_map(|(doc, memory_id, memory_type, domain, cluster, updated_rank, raw)| {
-                    let p: RawMemoryPayload = match serde_json::from_slice(&raw) {
-                        Ok(val) => val,
-                        Err(_) => return None,
-                    };
+                .map(|(doc, memory_id, memory_type, domain, cluster, updated_rank, raw)| {
+                    let raw_val: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| ())?;
+                    let obj = raw_val.as_object().ok_or(())?;
+                    for ts_key in ["updated_at", "created_at"] {
+                        if let Some(v) = obj.get(ts_key) {
+                            if !v.is_null() && !v.is_string() {
+                                return Err(());
+                            }
+                        }
+                    }
+                    let has_conf = obj.contains_key("confidence");
+                    let has_ev = obj.contains_key("evidence_ids");
+                    let has_supersession_bases = obj.contains_key("supersession_bases");
+                    let base_imp_val = obj
+                        .get("base_importance_score")
+                        .or_else(|| obj.get("importance_score"));
+                    let base_imp = json_as_unit_f64(base_imp_val, 0.55);
+
+                    let p: RawMemoryPayload = serde_json::from_value(raw_val).map_err(|_| ())?;
                     let mt = memory_type.to_ascii_lowercase();
                     let dom = domain.to_ascii_lowercase();
                     let clu = cluster.to_ascii_lowercase();
 
-                    let has_conf = p.confidence.is_some();
-                    let conf = json_as_f64(p.confidence.as_ref(), 0.72);
-                    let auth = json_as_f64(p.authority_score.as_ref(), 0.65);
-                    let base_imp = json_as_f64(p.importance_score.as_ref(), 0.55);
+                    let conf = json_as_unit_f64(p.confidence.as_ref(), 0.72);
+                    let auth = json_as_unit_f64(p.authority_score.as_ref(), 0.65);
                     let reinf_cnt = json_as_i64(p.reinforcement_count.as_ref(), 0).max(0) as f64;
                     let reinf = (1.0f64 + reinf_cnt).ln() / 8.0f64.ln();
                     let reinf = if reinf > 1.0 { 1.0 } else { reinf };
 
-                    let ttl_val = json_as_f64(p.ttl_days.as_ref(), default_ttl_for_type(&mt));
-                    let ttl_days = if ttl_val >= 1.0 { ttl_val } else { 1.0 };
+                    let default_ttl = default_ttl_for_type(&mt);
+                    let raw_ttl = match p.ttl_days.as_ref() {
+                        None | Some(serde_json::Value::Null) => default_ttl,
+                        Some(_) => {
+                            let val = json_as_f64(p.ttl_days.as_ref(), default_ttl);
+                            if val > 0.0 && val.is_finite() {
+                                val
+                            } else {
+                                default_ttl
+                            }
+                        }
+                    };
+                    let ttl_days = if raw_ttl >= 1.0 { raw_ttl } else { 1.0 };
 
-                    let updated_us = p
-                        .updated_at
-                        .as_deref()
-                        .and_then(parse_iso_utc_micros)
+                    let sort_us = p.updated_at.as_deref().and_then(parse_iso_utc_micros);
+                    let updated_us = sort_us
                         .or_else(|| p.created_at.as_deref().and_then(parse_iso_utc_micros))
                         .unwrap_or(i64::MIN);
+                    let effective_rank = match sort_us {
+                        Some(us) => (us as f64) / 1_000_000.0,
+                        None => updated_rank,
+                    };
 
                     let needs_py = json_is_truthy_nonnull(&p.valid_from)
                         || json_is_truthy_nonnull(&p.valid_to)
                         || json_is_truthy_nonnull(&p.review_after)
-                        || json_is_truthy_nonnull(&p.supersession_bases);
+                        || has_supersession_bases
+                        || (has_ev && p.evidence_ids.is_none());
 
                     let raw_vcode =
                         validity_code_from_str(&p.validity_state.as_deref().unwrap_or("active").to_ascii_lowercase());
@@ -683,7 +953,7 @@ impl MemoryRamIndexBuilder {
                         }
                     }
 
-                    let stored_score = json_as_f64(p.memory_score.as_ref(), 0.0);
+                    let stored_score = json_as_f64_preserve_nonfinite(p.memory_score.as_ref(), 0.0);
                     let source_page_key = p.source_page.as_deref().map(source_basename_no_ext).unwrap_or_default();
                     let subjects = match p.subject_entity_ids {
                         Some(StringOrVec::One(s)) => vec![s],
@@ -702,7 +972,7 @@ impl MemoryRamIndexBuilder {
                         flags |= FLAG_NEEDS_PYTHON_EVAL;
                     }
 
-                    Some(ParsedDoc {
+                    Ok(ParsedDoc {
                         doc,
                         memory_id,
                         memory_type: mt,
@@ -716,7 +986,7 @@ impl MemoryRamIndexBuilder {
                         reinforcement: reinf,
                         updated_us,
                         ttl_days,
-                        updated_rank,
+                        updated_rank: effective_rank,
                         validity_code: vcode,
                         purpose_hit,
                         stored_score,
@@ -725,6 +995,10 @@ impl MemoryRamIndexBuilder {
                 })
                 .collect()
         });
+        let parsed = match parsed {
+            Ok(v) => v,
+            Err(()) => return Ok(false),
+        };
 
         for item in parsed {
             let idx = item.doc as usize;
@@ -980,8 +1254,31 @@ impl MemoryRamIndex {
         self.inner.live_doc_count
     }
 
+    #[inline]
     pub fn gram_count(&self) -> usize {
         self.inner.gram_ranges.len()
+    }
+
+    pub fn save_snapshot(&self, py: Python<'_>, path: &str, stamp: &Bound<'_, PyBytes>) -> PyResult<()> {
+        let stamp_bytes = stamp.as_bytes().to_vec();
+        let data = Arc::clone(&self.inner);
+        py.detach(move || {
+            let payload = data.encode();
+            write_snapshot(path, MEMORY_SNAP_VERSION, &stamp_bytes, &payload)
+        })
+    }
+
+    #[staticmethod]
+    pub fn load_snapshot(py: Python<'_>, path: &str, expected_stamp: &Bound<'_, PyBytes>) -> Option<Self> {
+        let expected = expected_stamp.as_bytes().to_vec();
+        let path_owned = path.to_string();
+        let decoded = py.detach(move || {
+            let raw = read_snapshot(&path_owned, MEMORY_SNAP_VERSION, &expected)?;
+            MemoryRamData::decode(&raw)
+        })?;
+        Some(Self {
+            inner: Arc::new(decoded),
+        })
     }
 
     pub fn dynamic_doc_count(&self) -> usize {
@@ -1165,7 +1462,7 @@ impl MemoryRamIndex {
         fact_entity_mode: bool,
     ) -> PyResult<Py<PyTuple>> {
         let data = Arc::clone(&self.inner);
-        let (df_map, window_results, dyn_docs, dyn_rel, fact_overflow) = py.detach(move || {
+        let (df_map, window_results, dyn_docs, dyn_rel, fact_overflow, nonfinite_score) = py.detach(move || {
             let mut df_map: HashMap<String, u32> = HashMap::with_capacity(all_terms.len());
             if total_docs == 0 || windows.iter().all(|(k, _, _)| *k == 0) {
                 return (
@@ -1173,6 +1470,7 @@ impl MemoryRamIndex {
                     vec![Vec::<(String, bool)>::new(); windows.len()],
                     Vec::<u32>::new(),
                     HashMap::<u32, f64>::new(),
+                    false,
                     false,
                 );
             }
@@ -1345,6 +1643,7 @@ impl MemoryRamIndex {
                 Vec::new()
             };
             let mut fact_overflow = false;
+            let mut nonfinite_score = false;
             const FACT_UNCONFIRMED_CAP: usize = 2000;
 
             let mut visit_all = |doc: usize| {
@@ -1357,6 +1656,10 @@ impl MemoryRamIndex {
                     return;
                 }
                 let (mem_score, hidden) = data.current_score_and_hidden(doc, now_us, purpose_boost);
+                if !mem_score.is_finite() || !data.stored_score[doc].is_finite() {
+                    nonfinite_score = true;
+                    return;
+                }
                 let mem_id = data.memory_ids[doc].as_str();
                 let u_rank = data.updated_rank[doc];
                 let needs_text_check = fact_entity_mode
@@ -1453,8 +1756,14 @@ impl MemoryRamIndex {
                 window_results.push(out);
             }
 
-            (df_map, window_results, dyn_docs, dyn_rel, fact_overflow)
+            (df_map, window_results, dyn_docs, dyn_rel, fact_overflow, nonfinite_score)
         });
+
+        if nonfinite_score {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Non-finite scoped memory score has no supported ranking",
+            ));
+        }
 
         let obj = PyTuple::new(
             py,

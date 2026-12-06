@@ -7,7 +7,12 @@ import re
 from collections import Counter
 from filelock import FileLock
 from vector_lake import get_extension_root
-from vector_lake.wiki_utils import atomic_write_text, get_index_path, normalize_memory_key
+from vector_lake.wiki_utils import (
+    atomic_write_text,
+    get_index_path,
+    get_runtime_tmp_dir,
+    normalize_memory_key,
+)
 
 log = logging.getLogger("vector-lake-entity-dedup")
 
@@ -50,31 +55,54 @@ def _calculate_cosine_similarity(text1: str, text2: str) -> float:
     return float(numerator) / denominator
 
 
+_DEDUP_PREFIXES = (
+    'concept_', 'vendor_', 'institution_', 'person_', 'product_',
+    'event_', 'policy_', 'standard_', 'synthesis_', 'source_',
+)
+_DEDUP_STOPWORDS = (
+    '系统', '架构', '模型', '法则', '理论', '平台',
+    'system', 'model', 'theory', 'platform', '与', '的',
+)
+
+
 def strip_name(name: str) -> str:
-    name = name.replace('.md', '')
-    for prefix in ['Concept_', 'Vendor_', 'Institution_', 'Person_', 'Product_', 'Event_', 'Policy_', 'Standard_', 'Synthesis_', 'Source_']:
-        if name.startswith(prefix):
-            name = name[len(prefix):]
-    for w in ['系统', '架构', '模型', '法则', '理论', '平台', 'System', 'Model', 'Theory', 'Platform', '与', '的']:
-        name = name.replace(w, '')
-    name = re.sub(r'[\s_\-\(\)]+', '', name)
-    return name.lower()
+    name = str(name or '').strip()
+    if name.lower().endswith('.md'):
+        name = name[:-3]
+    lowered = name.lower()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _DEDUP_PREFIXES:
+            if lowered.startswith(prefix):
+                lowered = lowered[len(prefix):]
+                changed = True
+                break
+    for w in _DEDUP_STOPWORDS:
+        lowered = lowered.replace(w, '')
+    return re.sub(r'[\s_\-\(\)]+', '', lowered)
+
+
+def _norm_conflicts_short_symbols(a_norm: str, b_norm: str, a_stripped: str, b_stripped: str) -> bool:
+    """Keep short symbol-bearing technical names like 'C++' vs 'C#' distinct."""
+    if not (a_norm and a_norm == b_norm):
+        return False
+    if len(a_stripped) <= 5 or len(b_stripped) <= 5:
+        a_has_sym = any(not ch.isalnum() for ch in a_stripped)
+        b_has_sym = any(not ch.isalnum() for ch in b_stripped)
+        if (a_has_sym or b_has_sym) and a_stripped != b_stripped:
+            return True
+    return False
 
 
 def _dedup_node_payloads() -> dict | None:
-    """Node payloads for the duplicate check, from the ``page_index_nodes`` projection.
-
-    The check walks every node once reading ``title``, ``type``, ``aliases`` and ``summary``, and
-    used to parse the whole 17 MB ``index.json`` aggregate to do it.  The projection carries each
-    node's payload verbatim (``node_json``) and was verified equal to the file on the live corpus --
-    7 157 nodes, 0 missing, 0 extra, 0 differing payloads -- so this reads 7 157 rows instead.
-
-    Returns ``None`` when the projection cannot be used, which leaves the file as the fallback
-    rather than answering from a partial projection.
-    """
+    """Node payloads for the duplicate check, from the ``page_index_nodes`` projection."""
     try:
         from vector_lake.db_store import get_connection
+        from vector_lake.page_index_projection import projection_is_current
 
+        if not projection_is_current():
+            return None
         rows = get_connection().execute(
             "SELECT node_key, node_json FROM page_index_nodes"
         ).fetchall()
@@ -100,7 +128,16 @@ def check_duplicate_entity(candidate_title: str, candidate_type: str, candidate_
         candidate_summary: A brief summary of the entity to use for similarity matching.
     """
     # 1. Clean nested prefixes from candidate_title (e.g., "Concept_Person_XYZ" -> "XYZ")
-    candidate_title = re.sub(r'^(Concept|Vendor|Institution|Product|Person|Event|Source|Synthesis)[_-]+', '', candidate_title, flags=re.IGNORECASE).strip()
+    while True:
+        updated = re.sub(
+            r'^(Concept|Vendor|Institution|Product|Person|Event|Policy|Standard|Source|Synthesis)[_-]+',
+            '',
+            candidate_title,
+            flags=re.IGNORECASE,
+        ).strip()
+        if updated == candidate_title:
+            break
+        candidate_title = updated
     
     # 2. Normalize candidate_type (extract core type if nested, e.g., "concept_synthesis" -> "synthesis")
     candidate_type = candidate_type.strip().lower()
@@ -164,7 +201,13 @@ def check_duplicate_entity(candidate_title: str, candidate_type: str, candidate_
         existing_stripped = strip_name(existing_title)
             
         is_hard_match = False
-        if candidate_norm != "general" and (candidate_norm == existing_norm or candidate_norm in alias_norms):
+        if candidate_norm != "general" and (
+            (candidate_norm == existing_norm and not _norm_conflicts_short_symbols(candidate_norm, existing_norm, candidate_stripped, existing_stripped))
+            or any(
+                candidate_norm == a_norm and not _norm_conflicts_short_symbols(candidate_norm, a_norm, candidate_stripped, a_strip)
+                for a_norm, a_strip in zip(alias_norms, alias_stripped)
+            )
+        ):
             is_hard_match = True
         elif len(candidate_stripped) > 2 and (candidate_stripped == existing_stripped or candidate_stripped in alias_stripped):
             is_hard_match = True
@@ -200,7 +243,7 @@ def check_duplicate_entity(candidate_title: str, candidate_type: str, candidate_
             })
 
     # --- NEW CONCURRENCY LOGIC (Pending Entities Registry) ---
-    tmp_dir = get_extension_root() / "tmp"
+    tmp_dir = get_runtime_tmp_dir()
     tmp_dir.mkdir(parents=True, exist_ok=True)
     pending_path = tmp_dir / "pending_entities.json"
     lock_path = tmp_dir / "pending_entities.lock"
@@ -232,7 +275,11 @@ def check_duplicate_entity(candidate_title: str, candidate_type: str, candidate_
                 existing_stripped = strip_name(existing_title)
                 
                 is_hard_match = False
-                if candidate_norm == existing_norm and candidate_norm != "general":
+                if (
+                    candidate_norm == existing_norm
+                    and candidate_norm != "general"
+                    and not _norm_conflicts_short_symbols(candidate_norm, existing_norm, candidate_stripped, existing_stripped)
+                ):
                     is_hard_match = True
                 elif len(candidate_stripped) > 2 and candidate_stripped == existing_stripped:
                     is_hard_match = True

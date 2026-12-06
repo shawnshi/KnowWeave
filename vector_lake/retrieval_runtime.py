@@ -10,6 +10,7 @@ import inspect
 import logging
 import os
 from pathlib import Path
+import threading
 import time
 
 #: Process identity, so a ledger entry can say which process answered and how old it was.  Without
@@ -46,9 +47,23 @@ MAX_TOP_K = 50
 MAX_CONTEXT_CHARS = 200000
 MAX_SOURCE_BYTES = 512 * 1024
 MAX_TOTAL_SOURCE_BYTES = 4 * 1024 * 1024
+SOURCE_CACHE_MAX_ENTRIES = 256
+SOURCE_CACHE_MAX_BYTES = 16 * 1024 * 1024
 REQUEST_SECONDS = 15.0
 _CURRENT: ContextVar[RequestState | None] = ContextVar('retrieval_request', default=None)
+_SOURCE_CACHE_LOCK = threading.Lock()
+# resolved_path -> (mtime_ns, st_size, raw_byte_len, decoded_text)
+_SOURCE_CACHE: OrderedDict[str, tuple[int, int, int, str]] = OrderedDict()
+_SOURCE_CACHE_BYTES = 0
 log = logging.getLogger(__name__)
+
+
+def clear_source_cache() -> None:
+    """Drop the stat-verified Markdown read cache."""
+    global _SOURCE_CACHE_BYTES
+    with _SOURCE_CACHE_LOCK:
+        _SOURCE_CACHE.clear()
+        _SOURCE_CACHE_BYTES = 0
 
 
 class RetrievalBudgetExceeded(RuntimeError):
@@ -182,6 +197,7 @@ def track_connection(conn):
 
 
 def read_source(path: Path, *, root: Path | None = None) -> str:
+    global _SOURCE_CACHE_BYTES
     checkpoint()
     path = Path(path).resolve()
     if root is not None and not path.is_relative_to(Path(root).resolve()):
@@ -190,14 +206,45 @@ def read_source(path: Path, *, root: Path | None = None) -> str:
     allowance = min(MAX_SOURCE_BYTES, MAX_TOTAL_SOURCE_BYTES - state.source_bytes) if state else MAX_SOURCE_BYTES
     if allowance <= 0:
         raise SourceBudgetExceeded('Total source read budget exhausted')
+    st = path.stat()
+    cache_key = str(path)
+    with _SOURCE_CACHE_LOCK:
+        cached = _SOURCE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            raw_len, decoded = cached[2], cached[3]
+            if raw_len > allowance:
+                if state is not None:
+                    state.source_bytes += allowance
+                raise SourceBudgetExceeded('Source read limit/budget exceeded')
+            if state is not None:
+                state.source_bytes += raw_len
+            _SOURCE_CACHE.move_to_end(cache_key)
+            counter('source_cache_hit')
+            checkpoint()
+            return decoded
+
     with Path(path).open('rb') as stream:
         data = stream.read(allowance + 1)
     if state is not None:
         state.source_bytes += min(len(data), allowance)
     if len(data) > allowance:
         raise SourceBudgetExceeded('Source read limit/budget exceeded')
+    decoded = data.decode('utf-8')
+    raw_len = len(data)
+    if raw_len <= MAX_SOURCE_BYTES and raw_len <= SOURCE_CACHE_MAX_BYTES:
+        with _SOURCE_CACHE_LOCK:
+            prev = _SOURCE_CACHE.pop(cache_key, None)
+            if prev is not None:
+                _SOURCE_CACHE_BYTES -= prev[2]
+            _SOURCE_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, raw_len, decoded)
+            _SOURCE_CACHE_BYTES += raw_len
+            while _SOURCE_CACHE and (
+                len(_SOURCE_CACHE) > SOURCE_CACHE_MAX_ENTRIES or _SOURCE_CACHE_BYTES > SOURCE_CACHE_MAX_BYTES
+            ):
+                _, evicted = _SOURCE_CACHE.popitem(last=False)
+                _SOURCE_CACHE_BYTES -= evicted[2]
     checkpoint()
-    return data.decode('utf-8')
+    return decoded
 
 
 def defer_record(payload: dict) -> bool:

@@ -473,7 +473,10 @@ def validate_schema(
     if missing:
         raise SchemaViolationException(f"Schema Violation: Missing required frontmatter field '{missing[0]}'.")
     # 1.2 Type Validation
-    doc_type = frontmatter.get("type", "").lower()
+    raw_type = frontmatter.get("type", "")
+    if not isinstance(raw_type, str):
+        raise SchemaViolationException(f"Schema Violation: Invalid type '{raw_type}'. Must be one of {VALID_TYPES}.")
+    doc_type = raw_type.lower()
     if doc_type not in VALID_TYPES:
         raise SchemaViolationException(f"Schema Violation: Invalid type '{doc_type}'. Must be one of {VALID_TYPES}.")
 
@@ -502,7 +505,7 @@ def validate_schema(
         raise SchemaViolationException(f"Schema Violation: status '{status}' is invalid. Allowed: {VALID_STATUS}.")
 
     # 1.4b Operational Memory Privilege Separation (SEC-01)
-    mem_type = str(frontmatter.get("memory_type") or "").strip().lower()
+    mem_type = str(frontmatter.get("memory_type") or "").strip().lower().replace("-", "_")
     if mem_type in {"preference", "decision", "task_state"} and filename != CONTROLLED_MEMORY_TYPE_FILES[mem_type]:
         raise SchemaViolationException(
             f"Schema Violation: memory_type '{mem_type}' is restricted to controlled operational memory page "
@@ -550,10 +553,12 @@ def validate_schema(
         for te in tension_edges:
             if not isinstance(te, dict) or 'target' not in te or 'polarity' not in te or 'intensity' not in te:
                 raise SchemaViolationException("Schema Violation: 'tension_edges' items must contain target, polarity, and intensity.")
+            if isinstance(te['polarity'], bool) or isinstance(te['intensity'], bool):
+                raise SchemaViolationException("Schema Violation: tension_edges polarity and intensity must be floats.")
             try:
                 polarity = float(te['polarity'])
                 intensity = float(te['intensity'])
-            except ValueError:
+            except (ValueError, TypeError):
                 raise SchemaViolationException("Schema Violation: tension_edges polarity and intensity must be floats.")
             if not -1.0 <= polarity <= 1.0:
                 raise SchemaViolationException(f"Schema Violation: tension_edges polarity {polarity} out of bounds [-1.0, 1.0].")

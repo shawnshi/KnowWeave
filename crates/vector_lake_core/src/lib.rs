@@ -1,5 +1,6 @@
 use pyo3::prelude::*;
 
+mod bin_codec;
 mod gram_index;
 mod graph_backbone;
 mod graph_fusion;
@@ -9,7 +10,9 @@ mod markdown;
 mod memory_engine;
 mod name_matcher;
 mod name_pairs;
+mod page_engine;
 mod text_similarity;
+mod timeline_engine;
 mod tokenizer;
 
 #[pyfunction]
@@ -40,6 +43,7 @@ fn vector_lake_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(markdown::blocks_contract, m)?)?;
     m.add_function(wrap_pyfunction!(markdown::fast_extract_blocks, m)?)?;
     m.add_function(wrap_pyfunction!(markdown::fast_extract_wikilinks, m)?)?;
+    m.add_function(wrap_pyfunction!(markdown::fast_evidence_excerpt, m)?)?;
 
     // 模块 3: 图遍历与召回融合
     m.add_function(wrap_pyfunction!(
@@ -86,6 +90,14 @@ fn vector_lake_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<name_matcher::NameMatcherIndex>()?;
     m.add_class::<memory_engine::MemoryRamIndexBuilder>()?;
     m.add_class::<memory_engine::MemoryRamIndex>()?;
+
+    // 模块 9: Timeline 内存检索引擎与并行一致性校验
+    m.add_class::<timeline_engine::TimelineRamIndex>()?;
+    m.add_function(wrap_pyfunction!(timeline_engine::fast_timeline_parity, m)?)?;
+    m.add_function(wrap_pyfunction!(timeline_engine::fast_timeline_fingerprint, m)?)?;
+
+    // 模块 10: Page/FTS 内存倒排 BM25 引擎
+    m.add_class::<page_engine::PageRamIndex>()?;
 
     Ok(())
 }

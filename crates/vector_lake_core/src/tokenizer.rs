@@ -27,7 +27,11 @@ fn push_term(terms: &mut Vec<String>, total: &mut usize, term: &str) -> Result<(
     if terms.len() >= MAX_TERMS {
         return Err("terms exceed 256 input items");
     }
-    if term.is_empty() || term.chars().any(char::is_whitespace) {
+    if term.is_empty()
+        || term
+            .chars()
+            .any(|c| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+    {
         return Err("terms must be nonempty and contain no whitespace");
     }
     if term.chars().count() > MAX_TERM_CHARS {

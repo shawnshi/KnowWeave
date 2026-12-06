@@ -20,6 +20,10 @@ def is_link_or_junction(path: Path) -> bool:
     if not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return False
     tag = getattr(info, 'st_reparse_tag', None)
-    # Unknown Windows reparse metadata fails closed; known non-link cloud tags
-    # retain the former is_symlink/is_junction behavior.
-    return tag is None or tag in (stat.IO_REPARSE_TAG_MOUNT_POINT, stat.IO_REPARSE_TAG_SYMLINK)
+    # Unknown Windows reparse metadata fails closed; only known non-link cloud
+    # placeholder tags (Cloud Files / OneDrive) are treated as regular entries.
+    _SAFE_CLOUD_REPARSE_TAGS = {
+        0x80000021,  # IO_REPARSE_TAG_ONEDRIVE
+        *(0x9000001A | (i << 12) for i in range(16)),  # IO_REPARSE_TAG_CLOUD*
+    }
+    return tag is None or tag not in _SAFE_CLOUD_REPARSE_TAGS

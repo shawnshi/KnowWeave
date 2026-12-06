@@ -98,10 +98,10 @@ def _resolved_triple_weights(triples, alias_map, unique_cores, valid_keys):
     return weights
 
 TYPE_AFFINITY = {
-    "vendor": {"vendor": 0.8, "institution": 1.1, "product": 1.2, "person": 1.0, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.0, "standard": 1.0},
-    "institution": {"vendor": 1.1, "institution": 0.8, "product": 1.2, "person": 1.1, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.1, "standard": 1.1},
-    "product": {"vendor": 1.2, "institution": 1.2, "product": 0.8, "person": 1.0, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.0, "standard": 1.0},
-    "person": {"vendor": 1.0, "institution": 1.1, "product": 1.0, "person": 0.8, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.0, "standard": 1.0},
+    "vendor": {"vendor": 0.8, "institution": 1.1, "product": 1.2, "person": 1.0, "event": 1.0, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.0, "standard": 1.0},
+    "institution": {"vendor": 1.1, "institution": 0.8, "product": 1.2, "person": 1.1, "event": 1.0, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.1, "standard": 1.1},
+    "product": {"vendor": 1.2, "institution": 1.2, "product": 0.8, "person": 1.0, "event": 1.0, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.0, "standard": 1.0},
+    "person": {"vendor": 1.0, "institution": 1.1, "product": 1.0, "person": 0.8, "event": 1.0, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.0, "standard": 1.0},
     "event": {"vendor": 1.0, "institution": 1.0, "product": 1.0, "person": 1.0, "event": 0.8, "concept": 1.2, "source": 1.0, "synthesis": 1.0, "policy": 1.0, "standard": 1.0},
     "concept": {"vendor": 1.2, "institution": 1.2, "product": 1.2, "person": 1.2, "event": 1.2, "concept": 0.8, "source": 1.0, "synthesis": 1.2, "policy": 1.0, "standard": 1.0},
     "source": {"vendor": 1.0, "institution": 1.0, "product": 1.0, "person": 1.0, "event": 1.0, "concept": 1.0, "source": 0.5, "synthesis": 1.0, "policy": 1.0, "standard": 1.0},
@@ -657,7 +657,7 @@ def calculate_relevance(node_a: dict, node_b: dict, all_nodes: dict,
     
     if triples_a is None or triples_b is None:
         alias_map = _link_map_for_nodes(all_nodes)
-        _core_pages, unique_cores = core_name_maps(all_nodes.keys())
+        _core_pages, unique_cores = core_name_maps(all_nodes.keys(), _declared_names_for_nodes(all_nodes))
         if triples_a is None:
             triples_a = _resolved_triple_weights(node_a.get("triples"), alias_map, unique_cores, all_nodes)
         if triples_b is None:
@@ -754,7 +754,8 @@ def dedupe_and_prune_edges(
         if not source or not target or source == target:
             continue
         key = (source, target) if source <= target else (target, source)
-        weight = float(edge.get("weight") or 1.0)
+        raw_weight = edge.get("weight")
+        weight = 1.0 if raw_weight is None else float(raw_weight)
         if weight > best.get(key, float("-inf")):
             best[key] = weight
 
@@ -816,7 +817,7 @@ def _calculate_weighted_edges(index_data: dict, alias_map: dict | None = None) -
         claims = declared_names_from_nodes(nodes_dict)
         alias_map, _core_pages, unique_cores, _contested = build_link_map(nodes_dict.keys(), claims)
     else:
-        _core_pages, unique_cores = core_name_maps(nodes_dict.keys())
+        _core_pages, unique_cores = core_name_maps(nodes_dict.keys(), _declared_names_for_nodes(nodes_dict))
 
     # Pre-compute resolved links and sources sets for O(1) access inside the nested loop
     node_links = {}

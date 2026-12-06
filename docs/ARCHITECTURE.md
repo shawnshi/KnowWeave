@@ -300,15 +300,18 @@ CJK 分词仅使用 `rjieba`（统一入口 `vector_lake/tokenizer.py`）。无�
 
 #### 原生性能加速 (Rust Native Acceleration)
 
-可选原生核心 `vector_lake_core` 当前源版本为 **0.2.9**，位于 `crates/vector_lake_core`，采用 `cp38-abi3`（由 `vector_lake/native_core.py` 在导入前核验版本兼容性）。各调用路径是否有回退由自身契约决定，安装成功不等于正在运行的宿主已经加载新版本。
+可选原生核心 `vector_lake_core` 当前源版本为 **0.2.10**，位于 `crates/vector_lake_core`，采用 `cp38-abi3`（由 `vector_lake/native_core.py` 在导入前核验版本兼容性）。各调用路径是否有回退由自身契约决定，安装成功不等于正在运行的宿主已经加载新版本。
 
 |模块|调用路径|当前职责|
 |-|-|-|
+|`bin_codec`|`crates/vector_lake_core/src/bin_codec.rs`|零外部依赖二进制快照编解码、FNV-1a 校验及 FIPS 180-4 SHA-256|
 |`fast_gram_index`|`vector_lake/memory_gram_index.py`|紧凑 delta postings 解包、脏文档排除与权重累计|
-|`memory_engine`|`vector_lake/memory_ram_engine.py`|有界常驻 RAM 记忆索引（CSR postings + Rayon 并行加载 + 列式元数据 + Top-K 堆裁切）|
+|`memory_engine`|`vector_lake/memory_ram_engine.py`|有界常驻 RAM 记忆索引（CSR postings + Rayon 并行加载 + `.cache/memory_ram_v1.bin` 快照 + 列式元数据 + Top-K 堆裁切）|
+|`page_engine`|`vector_lake/page_ram_engine.py`、`vector_lake/tool_search.py`|常驻 RAM 页面 FTS BM25 引擎（`unicode61`/可选 Porter1 + rescue + scope join + `.cache/page_ram_v1.bin` 快照）|
+|`timeline_engine`|`vector_lake/tool_timeline.py`|`TimelineRamIndex`、Rayon 并行 `fast_timeline_parity`、`fast_timeline_fingerprint` 与 `.cache/timeline_ram_v1.bin` 快照|
 |`name_matcher`|`vector_lake/page_index_projection.py`|UTF-8 字节级 Aho-Corasick 实体名多模式匹配（缺核心时回退字面 `str.find`）|
-|`fast_markdown`|`vector_lake/wiki_utils.py`、`vector_lake/claim_extractor.py`|Frontmatter 分割、章节列表项计数与块提取|
-|`graph_fusion`|`vector_lake/tool_search.py`|PPR 图扩散；`PprIndex` 按图代际与 8 槽有界 LRU 缓存，`prepared_personalized_pagerank` 复用整数 ID 图；旧核心可回退至原入口|
+|`fast_markdown`|`vector_lake/wiki_utils.py`、`vector_lake/claim_extractor.py`、`vector_lake/tool_search.py`|Frontmatter 分割、章节列表项计数、块提取与 `fast_evidence_excerpt`|
+|`graph_fusion`|`vector_lake/tool_search.py`|PPR 图扩散；`PprIndex` 配合 `adjacency_readonly()` 冻结视图维持代际隔离的 8 槽有界 LRU 缓存，`prepared_personalized_pagerank` 复用整数 ID 图；旧核心可回退至原入口|
 |`graph_topology`|`vector_lake/indexer.py`|稀疏共现图的加权边计算|
 |`text_similarity`|`vector_lake/tool_lint.py`|名称相似度计算|
 |`local_bm25`|`vector_lake/tool_search.py`|同池 BM25 重排；缺少核心时保留上游顺序并告警，不另启 Python 重排器|

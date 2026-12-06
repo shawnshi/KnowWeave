@@ -193,7 +193,7 @@ SQL-backed 词法节点在可选向量工作前完成物化。到期后上下文
 * `VECTOR_LAKE_EMBEDDING_MAX_CONSECUTIVE_FAILURES`：连续失败批次上限，默认 `3`。
 * `VECTOR_LAKE_EMBEDDING_RUN_STALE_SECONDS`：embedding run 的租约过期时间，默认 `3600`（下限 `60`）秒。
 * `VECTOR_LAKE_MEMORY_SEARCH`：运行态记忆检索后端，默认 `gram`（精确 n-gram 倒排）；其他取值回退到投影扫描；`legacy` 强制旧路径。受域/簇检索（`domain=` / `cluster=`）与展示去重（`_display_groups=True`）在基座干净且加速器就绪时同样由索引/RAM 路径应答，语料 DF 与逐文档相关性来自倒排，胜出条目再交给 `score_memory_items` 精确重排，与 payload 扫描同解、只差开销。前提不成立时自动回退 payload 扫描且不加缓存。
-* `VECTOR_LAKE_MEMORY_RAM_MAX_BYTES`：有界常驻 RAM 记忆检索快照（`vector_lake/memory_ram_engine.py`）的内存上限字节数，默认 `167772160`（160 MiB）；设 `0` 关闭常驻 RAM 引擎并回退至磁盘 SQLite/扫描路径。需 `vector_lake_core` `0.2.9+` 且 `memory_gram` 基座干净；快照按 SQLite `data_version`、`total_changes`、`schema_version` 与 gram/purpose 指纹自动失效，在未提交写事务内自动绕过，并与原版排序器保持同解。
+* `VECTOR_LAKE_MEMORY_RAM_MAX_BYTES`：有界常驻 RAM 记忆检索快照（`vector_lake/memory_ram_engine.py`）的内存上限字节数，默认 `167772160`（160 MiB）；设 `0` 关闭常驻 RAM 引擎并回退至磁盘 SQLite/扫描路径。需 `vector_lake_core` `0.2.10+` 且 `memory_gram` 基座干净；支持 `.cache/memory_ram_v1.bin` 二进制冷启快照与 `payload_cache`（4096 项），按 SQLite `data_version`、`total_changes`、`schema_version` 与 gram/purpose 指纹自动失效，在未提交写事务内自动绕过，并与原版排序器保持同解。
 * `VECTOR_LAKE_IGNORE_SCHEDULED_LINT_STATE`：设值（非空）时忽略已完成的定时 lint 标记，用于强制重跑一次。
 * `VECTOR_LAKE_OUTBOX_MAX_PENDING_AGE_SECONDS`：outbox 最老待处理行的年龄阈值，默认 `300` 秒。
 * `VECTOR_LAKE_WRITE_LOCK_CONTENTION_WINDOW_SECONDS`：判定写锁争用是否仍属「当前」的滑动窗口，默认 `600` 秒。

@@ -64,7 +64,9 @@ def declared_names_from_nodes(nodes: Mapping[str, Mapping]) -> dict[str, list[st
         if isinstance(aliases, str):
             aliases = [aliases]
         for alias in aliases:
-            declared.setdefault(str(alias).strip(), []).append(str(key))
+            cleaned_alias = str(alias).strip() if alias is not None else ""
+            if cleaned_alias:
+                declared.setdefault(cleaned_alias, []).append(str(key))
     return declared
 
 
@@ -89,11 +91,14 @@ def core_name_maps(
         node_key = str(node_key)
         if node_key.startswith("System_") or f"{node_key}.md" in NON_NODE_WIKI_FILES:
             continue
+        if node_key in present:
+            continue
         present.add(node_key)
         core_pages[entity_identity_key(strip_prefix(node_key))].append(node_key)
+    owned_cores = set(core_pages)
     for name, pages in (declared or {}).items():
         key = entity_identity_key(strip_prefix(str(name)))
-        if key in core_pages:
+        if key in owned_cores:
             # An alias must not be able to contest a name some page *owns*.  Folding every declared
             # name in unconditionally took the live contested-key count from 36 to 185 and left 11
             # links unresolved that had resolved before, because one page's alias shadowed another

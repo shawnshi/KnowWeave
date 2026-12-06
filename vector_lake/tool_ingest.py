@@ -3,7 +3,9 @@ import os
 import hashlib
 import logging
 import re
+import threading
 import time
+import uuid
 
 import yaml
 from collections import Counter, defaultdict
@@ -27,6 +29,7 @@ from vector_lake.wiki_utils import (
     dump_yaml,
     get_raw_dir,
     get_wiki_dir,
+    get_meta_dir,
     get_index_path,
     is_private_raw_source,
     load_config,
@@ -385,74 +388,155 @@ def _raw_key(raw_path: str) -> str:
     return _name_key(Path(str(raw_path)).stem)
 
 
+_RAW_DECLARED_LOCK = threading.RLock()
+_RAW_DECLARED_CACHE: dict[str, dict[str, tuple[int, int, str, str, tuple[str, ...]]]] = {}
+_DISK_DECLARED_LOADED: set[str] = set()
+_COLLISION_MAP_CACHE: dict = {"key": None, "map": None}
+_CANDIDATE_NODES_CACHE: dict = {"key": None, "all_keys": None, "entries": None}
+
+
+def clear_ingest_caches() -> None:
+    """Drop in-process stat-verified ingest caches."""
+    with _RAW_DECLARED_LOCK:
+        _RAW_DECLARED_CACHE.clear()
+        _DISK_DECLARED_LOADED.clear()
+        _COLLISION_MAP_CACHE["key"] = None
+        _COLLISION_MAP_CACHE["map"] = None
+        _CANDIDATE_NODES_CACHE["key"] = None
+        _CANDIDATE_NODES_CACHE["all_keys"] = None
+        _CANDIDATE_NODES_CACHE["entries"] = None
+
+
+def _raw_declared_disk_path() -> Path | None:
+    try:
+        meta = get_meta_dir()
+    except Exception:
+        return None
+    if not meta.exists():
+        return None
+    return meta / ".cache" / "raw_declared_v1.json"
+
+
 def _declared_raw_sources() -> dict[str, dict]:
     """``{stem_key: {"page", "created", "source_hash"}}`` for every declared raw source.
 
-    Same scan as :func:`_declared_raw_keys`, carrying the three facts the reconciliation below
-    needs: which page declares the source, when that page was written, and -- for pages written
-    since :func:`_stamp_source_hash` exists -- the raw content hash the page was compiled from.
+    Uses a stat-verified incremental per-file cache + best-effort `.cache/raw_declared_v1.json`
+    so repeated scans only inspect newly added or modified Markdown files.
     """
     wiki_dir = get_wiki_dir()
     if not wiki_dir.exists():
         return {}
-    declared: dict[str, dict] = {}
-    for entry in os.scandir(wiki_dir):
-        if not entry.is_file() or not entry.name.endswith(".md"):
-            continue
-        try:
-            frontmatter = read_frontmatter_only(entry.path)
-        except Exception:
-            continue
-        record = {
-            "page": entry.name,
-            "created": str(frontmatter.get("created") or ""),
-            "source_hash": str(frontmatter.get("source_hash") or ""),
-        }
-        for source in frontmatter.get("sources") or []:
-            text = str(source).replace("\\", "/")
-            if "raw/" not in text:
+    wiki_dir_key = str(wiki_dir.resolve())
+    with _RAW_DECLARED_LOCK:
+        file_cache = _RAW_DECLARED_CACHE.setdefault(wiki_dir_key, {})
+        if wiki_dir_key not in _DISK_DECLARED_LOADED:
+            _DISK_DECLARED_LOADED.add(wiki_dir_key)
+            disk_path = _raw_declared_disk_path()
+            if disk_path is not None and disk_path.is_file():
+                try:
+                    raw_disk = json.loads(disk_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_disk, dict) and raw_disk.get("wiki_dir") == wiki_dir_key:
+                        entries = raw_disk.get("files") or {}
+                        if isinstance(entries, dict):
+                            for fname, rec in entries.items():
+                                if isinstance(rec, list) and len(rec) == 5:
+                                    file_cache[str(fname)] = (
+                                        int(rec[0]),
+                                        int(rec[1]),
+                                        str(rec[2] or ""),
+                                        str(rec[3] or ""),
+                                        tuple(str(k) for k in (rec[4] or ())),
+                                    )
+                except Exception:
+                    pass
+
+        seen_files: set[str] = set()
+        dirty = False
+        for entry in os.scandir(wiki_dir):
+            if not entry.is_file() or not entry.name.endswith(".md"):
                 continue
-            key = _raw_key(text)
-            if key and (key not in declared or (entry.name.startswith("Source_")
-                    and not declared[key]["page"].startswith("Source_"))):
-                declared[key] = record
-    return declared
+            fname = entry.name
+            seen_files.add(fname)
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            cached = file_cache.get(fname)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                continue
+            try:
+                frontmatter = read_frontmatter_only(entry.path)
+            except Exception:
+                continue
+            created = str(frontmatter.get("created") or "")
+            source_hash = str(frontmatter.get("source_hash") or "")
+            raw_keys_list: list[str] = []
+            for source in frontmatter.get("sources") or []:
+                text = str(source).replace("\\", "/")
+                if "raw/" not in text:
+                    continue
+                k = _raw_key(text)
+                if k:
+                    raw_keys_list.append(k)
+            file_cache[fname] = (
+                st.st_mtime_ns,
+                st.st_size,
+                created,
+                source_hash,
+                tuple(dict.fromkeys(raw_keys_list)),
+            )
+            dirty = True
+
+        vanished = [fname for fname in file_cache if fname not in seen_files]
+        if vanished:
+            for fname in vanished:
+                file_cache.pop(fname, None)
+            dirty = True
+
+        if dirty and len(file_cache) >= 50:
+            disk_path = _raw_declared_disk_path()
+            if disk_path is not None:
+                try:
+                    disk_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = disk_path.with_suffix(".json.tmp")
+                    tmp_path.write_text(
+                        json.dumps(
+                            {
+                                "wiki_dir": wiki_dir_key,
+                                "files": {
+                                    fname: [rec[0], rec[1], rec[2], rec[3], list(rec[4])]
+                                    for fname, rec in file_cache.items()
+                                },
+                            },
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_path, disk_path)
+                except OSError:
+                    pass
+
+        declared: dict[str, dict] = {}
+        for fname, (_, _, created, source_hash, raw_keys) in file_cache.items():
+            if not raw_keys:
+                continue
+            record = {
+                "page": fname,
+                "created": created,
+                "source_hash": source_hash,
+            }
+            for key in raw_keys:
+                if key not in declared or (
+                    fname.startswith("Source_") and not declared[key]["page"].startswith("Source_")
+                ):
+                    declared[key] = record
+        return declared
 
 
 def _declared_raw_keys() -> set:
-    """Stems of every raw source that some wiki page declares in its ``sources:``.
-
-    This is the authoritative "already ingested" signal, and it is path-form tolerant
-    once normalised (``a_b`` == ``a-b``, spaces and punctuation dropped).  Matching on
-    published Source *page names* cannot work for short stems (``AI.md``, ``品牌.md``):
-    the page's name cannot be trusted to locate it: pages are named by
-    ``canonical_source_name(raw)`` = ``Source_<sanitised stem>`` from one rule, while 443 of the
-    1 782 live Source pages carry the model-chosen ``Source_<dir>-<stem>-<hash8>`` of an earlier
-    convention, so a short stem never lands at the start and substring matching over-matches
-    unrelated pages.
-
-    Built from frontmatter only (one cheap head-read per page) and only when the caller
-    actually needs it, so an idle scan pays nothing.
-    """
-    wiki_dir = get_wiki_dir()
-    if not wiki_dir.exists():
-        return set()
-    keys = set()
-    for entry in os.scandir(wiki_dir):
-        if not entry.is_file() or not entry.name.endswith(".md"):
-            continue
-        try:
-            frontmatter = read_frontmatter_only(entry.path)
-        except Exception:
-            continue
-        for source in frontmatter.get("sources") or []:
-            text = str(source).replace("\\", "/")
-            if "raw/" not in text:
-                continue
-            key = _raw_key(text)
-            if key:
-                keys.add(key)
-    return keys
+    """Stems of every raw source that some wiki page declares in its ``sources:``."""
+    return set(_declared_raw_sources().keys())
 
 
 def _published_source_keys() -> list:
@@ -502,10 +586,11 @@ def raw_publication_index() -> dict:
     verdicts drifted (a name-only predicate called 88 raw files un-ingested where the
     union calls 73, and would have re-ingested 15 that were already published).
     """
+    declared_pages = _declared_raw_sources()
     return {
         "name_keys": _published_source_keys(),
-        "declared_keys": _declared_raw_keys(),
-        "declared_pages": _declared_raw_sources(),
+        "declared_keys": set(declared_pages.keys()),
+        "declared_pages": declared_pages,
     }
 
 
@@ -924,90 +1009,208 @@ def select_ingest_candidates(filepath: str, max_nodes: int = 40, _cache: dict | 
         if _cache is not None and "nodes" in _cache and "canonical_versions" in _cache:
             nodes = _cache["nodes"]
             canonical_versions = _cache["canonical_versions"]
+            precomputed_entries = None
         else:
-            index_data = json.loads(index_path.read_text(encoding="utf-8"))
-            nodes = index_data.get("nodes", {})
-            if not nodes:
-                return []
-            canonical_versions = governance_store.canonical_page_versions(set(nodes))
+            precomputed_entries = None
+            all_keys = None
+            try:
+                st = index_path.stat()
+                cache_key = (str(index_path.resolve()), st.st_mtime_ns, st.st_size)
+            except OSError:
+                cache_key = None
+            if _cache is None and cache_key is not None:
+                with _RAW_DECLARED_LOCK:
+                    if _CANDIDATE_NODES_CACHE.get("key") == cache_key:
+                        all_keys = _CANDIDATE_NODES_CACHE["all_keys"]
+                        precomputed_entries = _CANDIDATE_NODES_CACHE["entries"]
+            if precomputed_entries is None:
+                from vector_lake import page_index_projection
+                use_proj = False
+                if cache_key is not None and st.st_size >= 512 * 1024:
+                    try:
+                        use_proj = (
+                            index_path.resolve() == get_index_path().resolve()
+                            and page_index_projection.projection_is_current()
+                        )
+                    except Exception:
+                        use_proj = False
+                if use_proj:
+                    from vector_lake.db_store import get_connection
+                    nodes = {}
+                    for row in get_connection().execute(
+                        "SELECT node_key, node_json FROM page_index_nodes"
+                    ):
+                        nodes[str(row[0])] = json.loads(row[1])
+                else:
+                    index_data = json.loads(index_path.read_text(encoding="utf-8"))
+                    nodes = index_data.get("nodes", {})
+                if not nodes:
+                    return []
+                all_keys = set(nodes)
+                precomputed_entries = []
+                for key, node in nodes.items():
+                    node_type = str(node.get("type") or "").lower()
+                    if node_type not in INGEST_CANDIDATE_TYPES:
+                        continue
+                    filename = f"{key}.md"
+                    try:
+                        validate_wiki_filename(filename)
+                    except ValueError:
+                        continue
+                    aliases = node.get("aliases") or []
+                    if isinstance(aliases, str):
+                        aliases = [aliases]
+                    labels = [key.split("_", 1)[-1], node.get("title", ""), *aliases]
+                    labels_meta = []
+                    for label in labels:
+                        chinese_label = "".join(re.findall(r"[\u4e00-\u9fff]", str(label)))
+                        label_words = tuple(
+                            word for word in re.findall(r"\b[a-z0-9]{2,}\b", str(label).lower())
+                            if word not in INGEST_SEARCH_STOP_WORDS and word not in {"concept", "vendor", "institution"}
+                        )
+                        labels_meta.append((chinese_label, label_words))
+                    candidate_words = frozenset(
+                        word for word in re.findall(
+                            r"\b[a-z0-9]{2,}\b",
+                            f"{node.get('title', '')} {(node.get('summary', '') or '')[:500]}".lower(),
+                        )
+                        if word not in INGEST_SEARCH_STOP_WORDS and not word.isdigit()
+                    )
+                    precomputed_entries.append((key, node, node_type, tuple(labels_meta), candidate_words))
+                if _cache is None and cache_key is not None:
+                    with _RAW_DECLARED_LOCK:
+                        _CANDIDATE_NODES_CACHE["key"] = cache_key
+                        _CANDIDATE_NODES_CACHE["all_keys"] = all_keys
+                        _CANDIDATE_NODES_CACHE["entries"] = precomputed_entries
+            canonical_versions = governance_store.canonical_page_versions(all_keys)
             if _cache is not None:
                 _cache["nodes"] = nodes
                 _cache["canonical_versions"] = canonical_versions
 
         scored = []
-        wiki_dir = get_wiki_dir()
-        for key, node in nodes.items():
-            if str(node.get("type") or "").lower() not in INGEST_CANDIDATE_TYPES:
-                continue
-            filename = f"{key}.md"
-            try:
-                validate_wiki_filename(filename)
-            except ValueError:
-                continue
-            target_hash = canonical_versions.get(key)
-            if not target_hash:
-                continue
-            aliases = node.get("aliases") or []
-            if isinstance(aliases, str):
-                aliases = [aliases]
-            node_type = str(node.get("type") or "").lower()
-            labels = [key.split("_", 1)[-1], node.get("title", ""), *aliases]
-            score = 0
-            match_reasons = set()
-            title_boosted = False
-            for label in labels:
-                chinese_label = "".join(re.findall(r"[\u4e00-\u9fff]", str(label)))
-                if chinese_label and chinese_label not in INGEST_CHINESE_STOP_TERMS:
-                    is_valid_len = len(chinese_label) >= 3 or (
-                        len(chinese_label) == 2 and (
-                            node_type in {"person", "vendor", "institution", "product", "standard", "policy"}
-                            or (source_stem_norm and chinese_label in source_stem_norm)
+        source_words_set = set(source_words.keys())
+        if precomputed_entries is not None:
+            for key, node, node_type, labels_meta, candidate_words in precomputed_entries:
+                target_hash = canonical_versions.get(key)
+                if not target_hash:
+                    continue
+                score = 0
+                match_reasons = set()
+                title_boosted = False
+                for chinese_label, label_words in labels_meta:
+                    if chinese_label and chinese_label not in INGEST_CHINESE_STOP_TERMS:
+                        is_valid_len = len(chinese_label) >= 3 or (
+                            len(chinese_label) == 2 and (
+                                node_type in {"person", "vendor", "institution", "product", "standard", "policy"}
+                                or (source_stem_norm and chinese_label in source_stem_norm)
+                            )
                         )
-                    )
-                    if is_valid_len and chinese_label in source_norm:
-                        base_score = 180 + len(chinese_label)
-                        if not title_boosted and source_stem_norm and chinese_label in source_stem_norm:
-                            base_score += 100
-                            match_reasons.add(f"title_affinity:{chinese_label}")
+                        if is_valid_len and chinese_label in source_norm:
+                            base_score = 180 + len(chinese_label)
+                            if not title_boosted and source_stem_norm and chinese_label in source_stem_norm:
+                                base_score += 100
+                                match_reasons.add(f"title_affinity:{chinese_label}")
+                                title_boosted = True
+                            score = max(score, base_score)
+                            match_reasons.add(f"exact_chinese:{chinese_label}")
+                    if not chinese_label and label_words and all(word in source_words for word in label_words):
+                        term_score = (
+                            160 + sum(min(len(word), 12) for word in label_words)
+                            + sum(min(source_words[word], 5) for word in label_words)
+                        )
+                        if not title_boosted and source_stem_norm and any(w in source_stem_norm for w in label_words):
+                            term_score += 100
+                            match_reasons.add(f"title_affinity:{'+'.join(label_words)}")
                             title_boosted = True
-                        score = max(score, base_score)
-                        match_reasons.add(f"exact_chinese:{chinese_label}")
-                label_words = [
-                    word for word in re.findall(r"\b[a-z0-9]{2,}\b", str(label).lower())
-                    if word not in INGEST_SEARCH_STOP_WORDS and word not in {"concept", "vendor", "institution"}
-                ]
-                if not chinese_label and label_words and all(word in source_words for word in label_words):
-                    term_score = (
-                        160 + sum(min(len(word), 12) for word in label_words)
-                        + sum(min(source_words[word], 5) for word in label_words)
+                        score = max(score, term_score)
+                        match_reasons.add(f"exact_terms:{'+'.join(label_words)}")
+                for word in source_words_set & candidate_words:
+                    score += 45 if word in source_acronyms else min(len(word), 12)
+                    match_reasons.add(f"overlap:{word}")
+                if key in fts_match_set:
+                    score += 35
+                    match_reasons.add("fts_match")
+                if key in vector_sim_map:
+                    sim = vector_sim_map[key]
+                    if sim > 0.50:
+                        score += int(sim * 100)
+                        match_reasons.add(f"vector_sim:{sim:.2f}")
+                if score <= 0:
+                    continue
+                scored.append((score, key, node, target_hash, sorted(match_reasons)))
+        else:
+            for key, node in nodes.items():
+                if str(node.get("type") or "").lower() not in INGEST_CANDIDATE_TYPES:
+                    continue
+                filename = f"{key}.md"
+                try:
+                    validate_wiki_filename(filename)
+                except ValueError:
+                    continue
+                target_hash = canonical_versions.get(key)
+                if not target_hash:
+                    continue
+                aliases = node.get("aliases") or []
+                if isinstance(aliases, str):
+                    aliases = [aliases]
+                node_type = str(node.get("type") or "").lower()
+                labels = [key.split("_", 1)[-1], node.get("title", ""), *aliases]
+                score = 0
+                match_reasons = set()
+                title_boosted = False
+                for label in labels:
+                    chinese_label = "".join(re.findall(r"[\u4e00-\u9fff]", str(label)))
+                    if chinese_label and chinese_label not in INGEST_CHINESE_STOP_TERMS:
+                        is_valid_len = len(chinese_label) >= 3 or (
+                            len(chinese_label) == 2 and (
+                                node_type in {"person", "vendor", "institution", "product", "standard", "policy"}
+                                or (source_stem_norm and chinese_label in source_stem_norm)
+                            )
+                        )
+                        if is_valid_len and chinese_label in source_norm:
+                            base_score = 180 + len(chinese_label)
+                            if not title_boosted and source_stem_norm and chinese_label in source_stem_norm:
+                                base_score += 100
+                                match_reasons.add(f"title_affinity:{chinese_label}")
+                                title_boosted = True
+                            score = max(score, base_score)
+                            match_reasons.add(f"exact_chinese:{chinese_label}")
+                    label_words = [
+                        word for word in re.findall(r"\b[a-z0-9]{2,}\b", str(label).lower())
+                        if word not in INGEST_SEARCH_STOP_WORDS and word not in {"concept", "vendor", "institution"}
+                    ]
+                    if not chinese_label and label_words and all(word in source_words for word in label_words):
+                        term_score = (
+                            160 + sum(min(len(word), 12) for word in label_words)
+                            + sum(min(source_words[word], 5) for word in label_words)
+                        )
+                        if not title_boosted and source_stem_norm and any(w in source_stem_norm for w in label_words):
+                            term_score += 100
+                            match_reasons.add(f"title_affinity:{'+'.join(label_words)}")
+                            title_boosted = True
+                        score = max(score, term_score)
+                        match_reasons.add(f"exact_terms:{'+'.join(label_words)}")
+                candidate_words = {
+                    word for word in re.findall(
+                        r"\b[a-z0-9]{2,}\b",
+                        f"{node.get('title', '')} {(node.get('summary', '') or '')[:500]}".lower(),
                     )
-                    if not title_boosted and source_stem_norm and any(w in source_stem_norm for w in label_words):
-                        term_score += 100
-                        match_reasons.add(f"title_affinity:{'+'.join(label_words)}")
-                        title_boosted = True
-                    score = max(score, term_score)
-                    match_reasons.add(f"exact_terms:{'+'.join(label_words)}")
-            candidate_words = {
-                word for word in re.findall(
-                    r"\b[a-z0-9]{2,}\b",
-                    f"{node.get('title', '')} {(node.get('summary', '') or '')[:500]}".lower(),
-                )
-                if word not in INGEST_SEARCH_STOP_WORDS and not word.isdigit()
-            }
-            for word in source_words.keys() & candidate_words:
-                score += 45 if word in source_acronyms else min(len(word), 12)
-                match_reasons.add(f"overlap:{word}")
-            if key in fts_match_set:
-                score += 35
-                match_reasons.add("fts_match")
-            if key in vector_sim_map:
-                sim = vector_sim_map[key]
-                if sim > 0.50:
-                    score += int(sim * 100)
-                    match_reasons.add(f"vector_sim:{sim:.2f}")
-            if score <= 0:
-                continue
-            scored.append((score, key, node, target_hash, sorted(match_reasons)))
+                    if word not in INGEST_SEARCH_STOP_WORDS and not word.isdigit()
+                }
+                for word in source_words_set & candidate_words:
+                    score += 45 if word in source_acronyms else min(len(word), 12)
+                    match_reasons.add(f"overlap:{word}")
+                if key in fts_match_set:
+                    score += 35
+                    match_reasons.add("fts_match")
+                if key in vector_sim_map:
+                    sim = vector_sim_map[key]
+                    if sim > 0.50:
+                        score += int(sim * 100)
+                        match_reasons.add(f"vector_sim:{sim:.2f}")
+                if score <= 0:
+                    continue
+                scored.append((score, key, node, target_hash, sorted(match_reasons)))
         scored.sort(key=lambda item: (-item[0], item[1]))
         candidate_limit = max(1, int(max_nodes))
         scored = _stratify_candidates(scored, candidate_limit=candidate_limit)
@@ -1449,12 +1652,15 @@ def requeue_legacy_ingest_jobs() -> int:
     conn = db_store.get_connection()
     rows = conn.execute(
         "SELECT job_id, payload, task_packet_path, status FROM jobs "
-        "WHERE task_type = 'ingest' AND status IN ('queued', 'failed', 'awaiting_subagent')"
+        "WHERE task_type = 'ingest' "
+        "AND (status IN ('queued', 'awaiting_subagent') OR (status = 'failed' AND retries < ?))",
+        (db_store.MAX_INGEST_ATTEMPTS,),
     ).fetchall()
     migrations = []
     for row in rows:
+        raw_payload = row["payload"] or "{}"
         try:
-            payload = json.loads(row["payload"] or "{}")
+            payload = json.loads(raw_payload)
         except json.JSONDecodeError:
             continue
         if payload.get("ingest_contract_version") == INGEST_CONTRACT_VERSION:
@@ -1464,6 +1670,14 @@ def requeue_legacy_ingest_jobs() -> int:
         canonical_name = str(payload.get("canonical_name") or "")
         if not filepath or not file_hash or not canonical_name or not Path(filepath).exists():
             continue
+        digest_body = file_hash.removeprefix("sha256:").removeprefix("md5:")
+        if file_hash.startswith(("sha256:", "md5:")) or (
+            len(digest_body) in {32, 64} and all(ch in "0123456789abcdefABCDEF" for ch in digest_body)
+        ):
+            alg = "sha256" if file_hash.startswith("sha256:") or len(digest_body) == 64 else "md5"
+            disk_digest = calculate_hash(filepath, algorithm=alg)
+            if not disk_digest or disk_digest.lower() != digest_body.lower():
+                continue
         canonical_key = canonical_name[:-3] if canonical_name.endswith(".md") else canonical_name
         payload["source_hash"] = governance_store.canonical_page_versions({canonical_key}).get(
             canonical_key,
@@ -1477,14 +1691,14 @@ def requeue_legacy_ingest_jobs() -> int:
         payload["ingest_contract_version"] = INGEST_CONTRACT_VERSION
         payload["source_projection_hash"] = projection_hash(source_text)
         payload["integration_candidates"] = candidates
-        migrations.append((str(row["job_id"]), payload, str(row["task_packet_path"] or ""), row["status"]))
+        migrations.append((str(row["job_id"]), payload, raw_payload, str(row["task_packet_path"] or ""), row["status"]))
 
     if not migrations:
         return 0
     now = datetime.now(timezone.utc).isoformat()
     applied = []
     with db_store.transaction():
-        for job_id, payload, packet_path, status in migrations:
+        for job_id, payload, raw_payload, packet_path, status in migrations:
             # Awaiting work resets its handoff lease. Queued/failed keeps its state and attempts,
             # but an old packet path can survive a previous release or failure and must be retired.
             if status == "awaiting_subagent":
@@ -1493,14 +1707,14 @@ def requeue_legacy_ingest_jobs() -> int:
                     "error_msg = 'Legacy ingest packet rebuilt for the integration contract', "
                     "available_at = ?, updated_at = ?, task_packet_path = NULL, "
                     "lease_until = NULL, lease_owner = NULL, lease_token = NULL "
-                    "WHERE job_id = ? AND status = 'awaiting_subagent'",
-                    (json.dumps(payload, ensure_ascii=False), now, now, job_id),
+                    "WHERE job_id = ? AND status = 'awaiting_subagent' AND payload = ?",
+                    (json.dumps(payload, ensure_ascii=False), now, now, job_id, raw_payload),
                 )
             else:
                 cursor = conn.execute(
                     "UPDATE jobs SET payload = ?, updated_at = ?, task_packet_path = NULL "
-                    "WHERE job_id = ? AND status = ?",
-                    (json.dumps(payload, ensure_ascii=False), now, job_id, status),
+                    "WHERE job_id = ? AND status = ? AND payload = ?",
+                    (json.dumps(payload, ensure_ascii=False), now, job_id, status, raw_payload),
                 )
             if cursor.rowcount == 1:
                 applied.append((packet_path, status))
@@ -1936,21 +2150,60 @@ def auto_heal_tag_collisions(files: list[dict], index_path: Path | None = None) 
         return files
 
     try:
-        with open(index_path, "r", encoding="utf-8") as f:
-            index_data = json.load(f)
-        nodes = index_data.get("nodes", {})
-        if not nodes:
-            return files
+        st = index_path.stat()
+        cache_key = (str(index_path.resolve()), st.st_mtime_ns, st.st_size)
+        collision_map = None
+        with _RAW_DECLARED_LOCK:
+            if _COLLISION_MAP_CACHE.get("key") == cache_key:
+                collision_map = _COLLISION_MAP_CACHE.get("map")
+        if collision_map is None:
+            from vector_lake import page_index_projection
+            use_proj = (
+                st.st_size >= 512 * 1024
+                and index_path.resolve() == get_index_path().resolve()
+                and page_index_projection.projection_is_current()
+            )
+            if use_proj:
+                from vector_lake.db_store import get_connection
+                collision_map = {}
+                for node_id, title_raw, aliases_raw in get_connection().execute(
+                    "SELECT node_key, title, json_extract(node_json, '$.aliases') FROM page_index_nodes"
+                ):
+                    nid = str(node_id)
+                    title = str(title_raw or "").strip().lower()
+                    if title:
+                        collision_map[title] = nid
+                    if aliases_raw:
+                        try:
+                            aliases = json.loads(aliases_raw) if isinstance(aliases_raw, str) else aliases_raw
+                        except (TypeError, ValueError):
+                            aliases = ()
+                        for alias in aliases or ():
+                            al = str(alias).strip().lower()
+                            if al:
+                                collision_map[al] = nid
+            else:
+                with open(index_path, "r", encoding="utf-8") as f:
+                    index_data = json.load(f)
+                nodes = index_data.get("nodes", {})
+                if not nodes:
+                    return files
 
-        collision_map: dict[str, str] = {}
-        for node_id, node_data in nodes.items():
-            title = str(node_data.get("title") or "").strip().lower()
-            if title:
-                collision_map[title] = node_id
-            for alias in node_data.get("aliases") or []:
-                al = str(alias).strip().lower()
-                if al:
-                    collision_map[al] = node_id
+                collision_map = {}
+                for node_id, node_data in nodes.items():
+                    title = str(node_data.get("title") or "").strip().lower()
+                    if title:
+                        collision_map[title] = node_id
+                    for alias in node_data.get("aliases") or []:
+                        al = str(alias).strip().lower()
+                        if al:
+                            collision_map[al] = node_id
+            if collision_map:
+                with _RAW_DECLARED_LOCK:
+                    _COLLISION_MAP_CACHE["key"] = cache_key
+                    _COLLISION_MAP_CACHE["map"] = collision_map
+            if not collision_map:
+                return files
     except Exception as exc:
         log.warning("Could not build tag collision map for auto-healing: %s", exc)
         return files
@@ -2209,8 +2462,24 @@ def finalize_ingest(files_written: list, processed_data: dict) -> str:
                     if isinstance(edge, dict) and str(edge.get("target", "")).strip()
                 }
                 if target_names:
-                    with open(get_index_path(), "r", encoding="utf-8") as handle:
-                        index_nodes = json.load(handle).get("nodes", {}).values()
+                    from vector_lake import page_index_projection
+                    idx_path = get_index_path()
+                    if (
+                        idx_path.exists()
+                        and idx_path.stat().st_size >= 512 * 1024
+                        and page_index_projection.projection_is_current()
+                    ):
+                        from vector_lake.db_store import get_connection
+                        index_nodes = [
+                            json.loads(row[0])
+                            for row in get_connection().execute(
+                                "SELECT node_json FROM page_index_nodes "
+                                "WHERE json_array_length(json_extract(node_json, '$.tension_edges')) > 0"
+                            )
+                        ]
+                    else:
+                        with open(idx_path, "r", encoding="utf-8") as handle:
+                            index_nodes = json.load(handle).get("nodes", {}).values()
                     for node in index_nodes:
                         edges = node.get("tension_edges", [])
                         if any(isinstance(edge, dict) and edge.get("target") in target_names for edge in edges):
@@ -2219,12 +2488,35 @@ def finalize_ingest(files_written: list, processed_data: dict) -> str:
                                 "sources": node.get("sources", []),
                                 "tension_edges": edges,
                             })
-                for proposal in build_synthesis_proposals(candidate_records, contract):
-                    governance_store.enqueue_governance_item(
-                        proposal["type"], proposal["title"], proposal["description"],
-                        ", ".join(proposal["sources"]), proposal["search_queries"], proposal["affected_pages"],
-                    )
-                    proposal_count += 1
+                proposals = build_synthesis_proposals(candidate_records, contract)
+                if proposals:
+                    with governance_store.governance_queue_session():
+                        queue = governance_store.load_governance_queue()
+                        open_titles = {
+                            str(item.get("title") or "")
+                            for item in queue.get("items", [])
+                            if item.get("status") == "pending" and item.get("type") == "Synthesis-Proposal"
+                        }
+                        new_items = []
+                        for proposal in proposals:
+                            if proposal["title"] in open_titles:
+                                continue
+                            open_titles.add(proposal["title"])
+                            new_items.append({
+                                "item_id": f"gov_{uuid.uuid4().hex[:12]}",
+                                "type": proposal["type"],
+                                "title": proposal["title"],
+                                "description": proposal["description"],
+                                "created_at": governance_store._utc_now(),
+                                "status": "pending",
+                                "source": ", ".join(proposal["sources"]),
+                                "search_queries": proposal["search_queries"],
+                                "affected_pages": proposal["affected_pages"],
+                            })
+                        if new_items:
+                            queue.setdefault("items", []).extend(new_items)
+                            governance_store.save_governance_queue(queue)
+                            proposal_count += len(new_items)
             except Exception as exc:
                 log.warning("Ingest completed, but Synthesis-Proposal evaluation failed: %s", exc)
 

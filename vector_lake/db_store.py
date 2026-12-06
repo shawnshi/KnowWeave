@@ -707,7 +707,13 @@ def ensure_claim_index(conn: sqlite3.Connection | None = None, force: bool = Fal
         "deleted": 0,
         "rebuilt": 0,
     }
-    if (not force and result["canonical"] == result["projected"]) or _is_query_only(conn):
+    if (
+        not force
+        and result["canonical"] == result["projected"]
+        and not conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM claims src WHERE src.claim_id NOT IN (SELECT claim_id FROM claim_index))"
+        ).fetchone()[0]
+    ) or _is_query_only(conn):
         return result
     columns = ", ".join(_CLAIM_INDEX_COLUMNS)
 
@@ -966,7 +972,13 @@ def ensure_operational_memory_index(
         "deleted": 0,
         "rebuilt": 0,
     }
-    if (not force and result["canonical"] == result["projected"]) or _is_query_only(conn):
+    if (
+        not force
+        and result["canonical"] == result["projected"]
+        and not conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM operational_memory src WHERE src.memory_id NOT IN (SELECT memory_id FROM operational_memory_index))"
+        ).fetchone()[0]
+    ) or _is_query_only(conn):
         return result
 
     columns = ", ".join(_OM_INDEX_COLUMNS)
@@ -1703,6 +1715,12 @@ def _om_index_format_is_stale(conn: sqlite3.Connection) -> bool:
     return not {"source_rowid", "page_key", "memory_domain", "memory_cluster"} <= columns
 
 
+def _outbox_format_is_stale(conn: sqlite3.Connection) -> bool:
+    """Read-only: is ``payload_sha256`` or ``validation_mode`` missing on ``mutation_outbox``?"""
+    columns = _table_columns(conn, "mutation_outbox")
+    return not {"validation_mode", "payload_sha256"} <= columns
+
+
 def _om_source_rowid_is_stale(conn: sqlite3.Connection) -> bool:
     """Read-only: does ``operational_memory_index.source_rowid`` still name its source row?
 
@@ -1875,6 +1893,7 @@ def init_db():
         if (
             _schema_is_complete(db_path)
             and not _om_index_format_is_stale(get_connection())
+            and not _outbox_format_is_stale(get_connection())
             and not _om_source_rowid_is_stale(get_connection())
             and not _page_index_state_format_is_stale(get_connection())
             and not _entities_format_is_stale(get_connection())
@@ -2980,9 +2999,8 @@ def delete_node_cascade(node_key: str, *, affected_page_keys: set[str] | None = 
     with _fts_mutation() as conn:
         rows = conn.execute(
             "SELECT entity_id FROM entities "
-            "WHERE entity_id = ? OR canonical_name = ? "
-            "OR f_page_key = ?",
-            (node_key, node_key, node_key),
+            "WHERE entity_id = ? OR f_page_key = ?",
+            (node_key, node_key),
         ).fetchall()
         entity_ids = {row["entity_id"] for row in rows}
         related_ids = sorted(entity_ids | {node_key})
@@ -3034,6 +3052,30 @@ def delete_node_cascade(node_key: str, *, affected_page_keys: set[str] | None = 
             "DELETE FROM evidence WHERE f_page_key = ?",
             (node_key,),
         )
+        if old_claim_ids:
+            deleted_claims_json = json.dumps(sorted(old_claim_ids), ensure_ascii=False)
+            touched_ev = conn.execute(
+                "SELECT DISTINCT e.evidence_id, e.data_json FROM evidence e "
+                "WHERE EXISTS (SELECT 1 FROM json_each(e.data_json, '$.supports_claim_ids') s WHERE s.value IN (SELECT value FROM json_each(?))) "
+                "OR EXISTS (SELECT 1 FROM json_each(e.data_json, '$.contradicts_claim_ids') c WHERE c.value IN (SELECT value FROM json_each(?)))",
+                (deleted_claims_json, deleted_claims_json),
+            ).fetchall()
+            if touched_ev:
+                ev_updates = []
+                now_ev = datetime.now(timezone.utc).isoformat()
+                for ev_row in touched_ev:
+                    ev_data = json.loads(ev_row["data_json"])
+                    ev_data["supports_claim_ids"] = [
+                        cid for cid in ev_data.get("supports_claim_ids", []) if cid not in old_claim_ids
+                    ]
+                    ev_data["contradicts_claim_ids"] = [
+                        cid for cid in ev_data.get("contradicts_claim_ids", []) if cid not in old_claim_ids
+                    ]
+                    ev_updates.append((json.dumps(ev_data, ensure_ascii=False), now_ev, ev_row["evidence_id"]))
+                conn.executemany(
+                    "UPDATE evidence SET data_json = ?, updated_at = ? WHERE evidence_id = ?",
+                    ev_updates,
+                )
         conn.execute(
             "DELETE FROM sources WHERE source_id = ? OR "
             "json_extract(data_json, '$.canonical_source_page') = ?",
@@ -3225,7 +3267,12 @@ def enqueue_mutation(filename: str, mutation_type: str, payload_text: str | None
     conn = get_connection()
     now = datetime.now(timezone.utc).isoformat()
     with transaction():
-        existing = conn.execute("SELECT * FROM mutation_outbox WHERE idempotency_key=?", (idempotency_key,)).fetchone() if idempotency_key else None
+        existing = conn.execute(
+            "SELECT * FROM mutation_outbox WHERE idempotency_key=? "
+            "ORDER BY CASE WHEN status IN ('pending','processing') THEN 0 ELSE 1 END, "
+            "projection_generation DESC, id DESC LIMIT 1",
+            (idempotency_key,),
+        ).fetchone() if idempotency_key else None
         if existing and (existing["filename"] != filename or existing["mutation_type"] != mutation_type):
             raise ValueError("Idempotency key belongs to a different page or mutation type")
         latest = conn.execute("SELECT id,projection_generation FROM mutation_outbox WHERE filename=? ORDER BY projection_generation DESC,id DESC LIMIT 1", (filename,)).fetchone()
@@ -3237,6 +3284,11 @@ def enqueue_mutation(filename: str, mutation_type: str, payload_text: str | None
         payload_digest = hashlib.sha256(payload_text.encode("utf-8")).hexdigest() if payload_text is not None else None
         if existing:
             outbox_id = int(existing["id"])
+            conn.execute(
+                "UPDATE mutation_outbox SET status='superseded',superseded_by=?,lease_until=NULL,lease_owner=NULL,lease_token=NULL "
+                "WHERE filename=? AND id<>? AND status IN ('pending','processing','failed') AND projection_generation<?",
+                (outbox_id, filename, outbox_id, revision),
+            )
             conn.execute("UPDATE mutation_outbox SET status='pending', attempt_count=0, last_error=NULL, available_at=?, "
                          "started_at=NULL,completed_at=NULL,lease_until=NULL,lease_owner=NULL,lease_token=NULL, "
                          "payload_text=?,payload_sha256=?,validation_mode=?,projection_generation=?,base_version=NULL,superseded_by=NULL WHERE id=?",
@@ -3245,9 +3297,11 @@ def enqueue_mutation(filename: str, mutation_type: str, payload_text: str | None
             cursor = conn.execute("INSERT INTO mutation_outbox (filename,mutation_type,payload_text,payload_sha256,status,attempt_count,created_at,available_at,idempotency_key,validation_mode,projection_generation) "
                                   "VALUES (?,?,?,?,'pending',0,?,?,?,?,?)", (filename, mutation_type, payload_text, payload_digest, now, now, idempotency_key, validation_mode, revision))
             outbox_id = int(cursor.lastrowid)
-        conn.execute("UPDATE mutation_outbox SET status='superseded',superseded_by=?,lease_until=NULL,lease_owner=NULL,lease_token=NULL "
-                     "WHERE filename=? AND id<>? AND status IN ('pending','processing','failed') AND projection_generation<?",
-                     (outbox_id, filename, outbox_id, revision))
+            conn.execute(
+                "UPDATE mutation_outbox SET status='superseded',superseded_by=?,lease_until=NULL,lease_owner=NULL,lease_token=NULL "
+                "WHERE filename=? AND id<>? AND status IN ('pending','processing','failed') AND projection_generation<?",
+                (outbox_id, filename, outbox_id, revision),
+            )
         return outbox_id
 
 
@@ -3268,12 +3322,12 @@ def is_managed_projection_state(filename: str, mutation_type: str, payload_text:
     init_db()
     conn = get_connection()
     has_digest = "payload_sha256" in _table_columns(conn, "mutation_outbox")
-    cols = "mutation_type, payload_text, payload_sha256" if has_digest else "mutation_type, payload_text"
+    cols = "status, mutation_type, payload_text, payload_sha256" if has_digest else "status, mutation_type, payload_text"
     row = conn.execute(
         f"SELECT {cols} FROM mutation_outbox WHERE filename=? ORDER BY " + mutation_outbox_revision_order() + " LIMIT 1",
         (str(filename),),
     ).fetchone()
-    if row is None or row["mutation_type"] != mutation_type:
+    if row is None or str(row["status"] or "") in ("cancelled", "failed") or row["mutation_type"] != mutation_type:
         return False
     if mutation_type == "delete":
         return True
@@ -3338,15 +3392,24 @@ def clear_failed_outbox_rows(filename: str | None = None) -> int:
         return int(cur.rowcount or 0)
 
 
-def claim_mutation_outbox(limit: int = 50, lease_seconds: int = 120, *, lease_owner: str | None = None) -> list[dict]:
+def claim_mutation_outbox(limit: int = 50, lease_seconds: int = 120, *, lease_owner: str | None = None, max_attempts: int = 3) -> list[dict]:
     ensure_mutation_outbox_fencing()
     conn = get_connection()
-    now_dt = datetime.now(timezone.utc)
-    now = now_dt.isoformat()
-    lease_until = (now_dt + timedelta(seconds=max(1, lease_seconds))).isoformat()
     owner = lease_owner or f"{os.getpid()}:{uuid.uuid4().hex}"
+    attempt_cap = max(1, int(max_attempts))
     with transaction():
-        rows = conn.execute("SELECT old.id FROM mutation_outbox old WHERE ((status='pending' AND COALESCE(available_at,created_at,'')<=?) "
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_until = (now_dt + timedelta(seconds=max(1, lease_seconds))).isoformat()
+        conn.execute(
+            "UPDATE mutation_outbox SET status='failed', "
+            "last_error=COALESCE(NULLIF(last_error,''), 'Processing lease expired at max attempts'), "
+            "lease_until=NULL, lease_owner=NULL, lease_token=NULL "
+            "WHERE status='processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until)<=julianday(?)) "
+            "AND COALESCE(attempt_count,0) >= ?",
+            (now, attempt_cap),
+        )
+        rows = conn.execute("SELECT old.id FROM mutation_outbox old WHERE ((status='pending' AND julianday(COALESCE(available_at,created_at))<=julianday(?)) "
                             "OR (status='processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until)<=julianday(?)))) "
                             "AND NOT EXISTS (SELECT 1 FROM mutation_outbox newer WHERE newer.filename IS old.filename AND "
                             "(newer.projection_generation>old.projection_generation OR (newer.projection_generation=old.projection_generation AND newer.id>old.id))) "
@@ -3642,7 +3705,7 @@ def _job_is_terminal_unsuccessful(conn, job_id: str) -> bool:
     row = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
     if row is None:
         return False
-    return str(row["status"]) in INGEST_JOB_TERMINAL_FAILURE
+    return str(row["status"]) in {"failed", "cancelled"}
 
 
 def enqueue_job(
@@ -3735,14 +3798,14 @@ MAX_INGEST_ATTEMPTS = 3
 def claim_pending_jobs(limit: int = 10, lease_seconds: int = 300) -> list[dict]:
     init_db()
     conn = get_connection()
-    now_dt = datetime.now(timezone.utc)
-    now = now_dt.isoformat()
-    lease_until = (now_dt + timedelta(seconds=max(1, lease_seconds))).isoformat()
     with transaction():
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_until = (now_dt + timedelta(seconds=max(1, lease_seconds))).isoformat()
         rows = conn.execute(
             "SELECT job_id FROM jobs WHERE task_type != 'ingest_recompile' AND "
-            "((status IN ('queued', 'failed') AND retries < ? AND COALESCE(available_at, created_at, '') <= ?) "
-            "OR (status = 'dispatched' AND COALESCE(lease_until, '') <= ?)) "
+            "((status IN ('queued', 'failed') AND retries < ? AND julianday(COALESCE(available_at, created_at)) <= julianday(?)) "
+            "OR (status = 'dispatched' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?)))) "
             "ORDER BY created_at ASC LIMIT ?",
             (MAX_INGEST_ATTEMPTS, now, now, max(1, int(limit))),
         ).fetchall()
@@ -3843,19 +3906,19 @@ def claim_subagent_jobs(
 
     init_db()
     conn = get_connection()
-    now_dt = datetime.now(timezone.utc)
-    now = now_dt.isoformat()
-    lease_until = (now_dt + timedelta(seconds=max(1, int(lease_seconds)))).isoformat()
     owner = str(
         lease_owner
         or os.environ.get("VECTOR_LAKE_SUBAGENT_RUN_ID")
         or f"{socket.gethostname()}:{os.getpid()}"
     )
     with transaction():
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_until = (now_dt + timedelta(seconds=max(1, int(lease_seconds)))).isoformat()
         rows = conn.execute(
             "SELECT job_id FROM jobs WHERE task_type IN ('ingest', 'ingest_recompile') AND "
             "(status = 'awaiting_subagent' OR "
-            "(status = 'subagent_processing' AND COALESCE(lease_until, '') <= ?)) "
+            "(status = 'subagent_processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?)))) "
             "ORDER BY created_at ASC LIMIT ?",
             (now, max(1, int(limit))),
         ).fetchall()
@@ -3870,7 +3933,7 @@ def claim_subagent_jobs(
                 "lease_owner = ?, lease_token = ?, "
                 "lease_generation = COALESCE(lease_generation, 0) + 1, updated_at = ? "
                 "WHERE job_id = ? AND (status = 'awaiting_subagent' OR "
-                "(status = 'subagent_processing' AND COALESCE(lease_until, '') <= ?))",
+                "(status = 'subagent_processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?))))",
                 (lease_until, owner, lease_token, now, job_id, now),
             )
             if cursor.rowcount != 1:
@@ -3984,17 +4047,41 @@ def finalize_ingest_job(
 def expire_stale_subagent_jobs(max_age_seconds: int = 86400) -> int:
     init_db()
     conn = get_connection()
-    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(1, int(max_age_seconds)))).isoformat()
-    now_str = datetime.now(timezone.utc).isoformat()
     with transaction():
+        now_dt = datetime.now(timezone.utc)
+        cutoff = (now_dt - timedelta(seconds=max(1, int(max_age_seconds)))).isoformat()
+        now_str = now_dt.isoformat()
+        expiring = conn.execute(
+            "SELECT payload, retries, lease_generation FROM jobs "
+            "WHERE status = 'awaiting_subagent' AND julianday(updated_at) < julianday(?)",
+            (cutoff,),
+        ).fetchall()
         cursor = conn.execute(
             "UPDATE jobs SET status = 'failed', "
             "retries = retries + CASE WHEN COALESCE(lease_generation, 0) > 0 THEN 1 ELSE 0 END, "
             "error_msg = 'Subagent task packet expired before finalization', updated_at = ?, "
             "available_at = ?, lease_until = NULL, lease_owner = NULL, lease_token = NULL "
-            "WHERE status = 'awaiting_subagent' AND updated_at < ?",
+            "WHERE status = 'awaiting_subagent' AND julianday(updated_at) < julianday(?)",
             (now_str, now_str, cutoff),
         )
+        for row in expiring:
+            new_retries = int(row["retries"] or 0) + (1 if int(row["lease_generation"] or 0) > 0 else 0)
+            if new_retries < MAX_INGEST_ATTEMPTS:
+                continue
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            filepath = str(payload.get("filepath") or "")
+            file_hash = str(payload.get("hash") or "")
+            if filepath and file_hash:
+                conn.execute(
+                    "INSERT INTO ingest_abandoned_sources (filepath, file_hash, reason, terminal_jobs, abandoned_at) "
+                    "VALUES (?, ?, 'Subagent task packet expired before finalization', 1, ?) "
+                    "ON CONFLICT(filepath, file_hash) DO UPDATE SET "
+                    "reason = excluded.reason, terminal_jobs = terminal_jobs + 1, abandoned_at = excluded.abandoned_at",
+                    (filepath, file_hash, now_str),
+                )
         return int(cursor.rowcount or 0)
 
 def record_abandoned_source(filepath: str, file_hash: str, reason: str) -> int:

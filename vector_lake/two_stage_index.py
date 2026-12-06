@@ -153,6 +153,13 @@ def status(conn: sqlite3.Connection) -> dict | None:
     # time, which any legitimate write after the build would break.
     if len(set(counts.values())) != 1:
         return None
+    drift = conn.execute(
+        f"SELECT 1 FROM vec_embeddings e "
+        f"LEFT JOIN {FLOAT_TABLE} f ON f.page_key = e.page_key "
+        f"WHERE f.page_key IS NULL LIMIT 1"
+    ).fetchone()
+    if drift is not None:
+        return None
     from vector_lake import scoped_retrieval_index
     return {
         "model": model,

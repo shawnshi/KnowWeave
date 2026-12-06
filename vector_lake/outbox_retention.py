@@ -33,7 +33,7 @@ log = logging.getLogger("vector-lake-outbox-retention")
 #: Terminal rows older than this lose their payload.  Long enough that a retry or a replayed repair
 #: from the same working session still revives the original row; short enough to bound the file.
 DEFAULT_KEEP_DAYS = 30
-TERMINAL_STATES = ("completed", "superseded", "cancelled", "failed")
+TERMINAL_STATES = ("completed", "superseded", "cancelled")
 
 
 def keep_days() -> int:

@@ -82,6 +82,10 @@ def _type_prefix(key: str) -> str:
 
 def _candidate_name_pairs(names: list[str], threshold: float):
     """Yield upper-bound survivors in the legacy length-bucket order, in bounded batches."""
+    import math
+
+    if not math.isfinite(threshold) or not 0.0 <= threshold < 1.0:
+        raise ValueError("threshold must be finite and in [0, 1)")
     native = getattr(vector_lake_core, "NamePairIndex", None) if HAVE_CORE else None
     if (native is not None and len(names) <= 100_000
             and sum(map(len, names)) <= 16_000_000

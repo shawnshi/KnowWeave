@@ -11,6 +11,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 import json
 import logging
 import os
@@ -19,18 +20,22 @@ import threading
 
 from vector_lake import memory_gram_index as gram
 from vector_lake import retrieval_runtime as runtime
-from vector_lake.native_core import load_native_core
+from vector_lake.native_core import EXPECTED_CORE_VERSION, load_native_core
+from vector_lake.wiki_utils import get_meta_dir
 
 log = logging.getLogger("vector-lake-memory-ram")
 
 DEFAULT_MEMORY_RAM_MAX_BYTES = 160 * 1024 * 1024  # 160 MiB
 LONG_TERM_CACHE_LIMIT = 512
+PAYLOAD_CACHE_LIMIT = 4096
+MAX_CONNECTION_BINDINGS = 8
 GRAM_FETCH_BATCH = 10_000
 DOC_FETCH_BATCH = 4_000
 VERIFY_FETCH_BATCH = 4_000
 
 _LOCK = threading.RLock()
 _SNAPSHOT: _RamSnapshot | None = None
+_BINDINGS: OrderedDict[sqlite3.Connection, tuple] = OrderedDict()
 _PID = os.getpid()
 
 
@@ -41,6 +46,45 @@ class _RamSnapshot:
     purpose_key: tuple
     index: object
     long_term_cache: OrderedDict[str, list[tuple[int, int]]]
+    payload_cache: OrderedDict[str, tuple[dict, int]]
+
+
+def _memory_ram_snapshot_path() -> Path | None:
+    try:
+        meta = get_meta_dir()
+    except Exception:
+        return None
+    if not meta.exists():
+        return None
+    return meta / ".cache" / "memory_ram_v1.bin"
+
+
+def _memory_snapshot_stamp_bytes(
+    db_id: tuple, gram_stamp: tuple, om_foot: tuple[int, int], purpose_key: tuple
+) -> bytes:
+    payload = json.dumps(
+        {
+            "db": str(db_id[0]),
+            "gram": gram_stamp,
+            "om": om_foot,
+            "pk": purpose_key,
+            "core": EXPECTED_CORE_VERSION,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return payload.encode("utf-8")
+
+
+def _has_non_ascii_cased(terms: list[str]) -> bool:
+    return any(ord(ch) > 127 and ch.lower() != ch.upper() for term in terms for ch in term)
+
+
+def _om_footprint(conn: sqlite3.Connection) -> tuple[int, int]:
+    row = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM operational_memory").fetchone()
+    return (int(row[0] or 0), int(row[1] or 0))
 
 
 def max_ram_bytes() -> int:
@@ -59,12 +103,14 @@ def clear() -> None:
     global _SNAPSHOT
     with _LOCK:
         _SNAPSHOT = None
+        _BINDINGS.clear()
 
 
 def _after_fork() -> None:
     global _LOCK, _SNAPSHOT, _PID
     _LOCK = threading.RLock()
     _SNAPSHOT = None
+    _BINDINGS.clear()
     _PID = os.getpid()
 
 
@@ -133,12 +179,12 @@ def _gram_state_stamp(conn: sqlite3.Connection) -> tuple | None:
     )
 
 
-def _connection_stamp(conn: sqlite3.Connection, gram_stamp: tuple) -> tuple:
+def _connection_stamp(conn: sqlite3.Connection, gram_stamp: tuple, om_foot: tuple[int, int]) -> tuple:
     return (
         int(conn.execute("PRAGMA data_version").fetchone()[0]),
         int(conn.total_changes),
         int(conn.execute("PRAGMA schema_version").fetchone()[0]),
-        gram_stamp,
+        (gram_stamp, om_foot),
     )
 
 
@@ -207,13 +253,15 @@ def _build_snapshot(
             doc_cursor.close()
 
         index = builder.finish()
-        stamp = _connection_stamp(conn, gram_stamp)
+        om_foot = _om_footprint(conn)
+        stamp = _connection_stamp(conn, gram_stamp, om_foot)
         return _RamSnapshot(
             db_identity=db_id,
             stamp=stamp,
             purpose_key=purpose_key,
             index=index,
             long_term_cache=OrderedDict(),
+            payload_cache=OrderedDict(),
         )
 
 
@@ -233,25 +281,69 @@ def _acquire_snapshot(conn: sqlite3.Connection, *, allow_read_tx: bool = False):
     with _LOCK:
         if _PID != os.getpid():
             _SNAPSHOT = None
+            _BINDINGS.clear()
             _PID = os.getpid()
 
+        dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        tc = int(conn.total_changes)
+        sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
         snap = _SNAPSHOT
         if snap is not None and snap.db_identity == db_id and snap.purpose_key == purpose_key:
-            dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
-            tc = int(conn.total_changes)
-            sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-            if snap.stamp[0] == dv and snap.stamp[1] == tc and snap.stamp[2] == sv:
+            bound = _BINDINGS.get(conn)
+            if bound is not None and bound == (dv, tc, sv, snap.stamp[3]):
+                _BINDINGS.move_to_end(conn)
                 return snap, purpose_boost
-            # Connection changes or external write occurred; check whether gram state moved.
+            # First use on this connection or connection/external write occurred:
+            # verify live gram usability and operational_memory footprint before reusing.
             gram_stamp = _gram_state_stamp(conn)
             if gram_stamp is None:
                 _SNAPSHOT = None
+                _BINDINGS.clear()
                 return None, purpose_boost
-            if snap.stamp[3] == gram_stamp and dv == snap.stamp[0] and tc == snap.stamp[1] and sv == snap.stamp[2]:
+            om_foot = _om_footprint(conn)
+            if snap.stamp[3] == (gram_stamp, om_foot):
+                if (dv, tc, sv) != (snap.stamp[0], snap.stamp[1], snap.stamp[2]):
+                    snap.payload_cache.clear()
+                _BINDINGS[conn] = (dv, tc, sv, snap.stamp[3])
+                _BINDINGS.move_to_end(conn)
+                while len(_BINDINGS) > MAX_CONNECTION_BINDINGS:
+                    _BINDINGS.popitem(last=False)
                 return snap, purpose_boost
+
+        gram_stamp = _gram_state_stamp(conn)
+        if gram_stamp is None:
+            _SNAPSHOT = None
+            _BINDINGS.clear()
+            return None, purpose_boost
+        om_foot = _om_footprint(conn)
+        snap_path = _memory_ram_snapshot_path()
+        stamp_bytes = _memory_snapshot_stamp_bytes(db_id, gram_stamp, om_foot, purpose_key)
+        if snap_path is not None and hasattr(core.MemoryRamIndex, "load_snapshot"):
+            loaded_idx = core.MemoryRamIndex.load_snapshot(str(snap_path), stamp_bytes)
+            if loaded_idx is not None and loaded_idx.ram_bytes() <= max_bytes:
+                loaded_snap = _RamSnapshot(
+                    db_identity=db_id,
+                    stamp=(dv, tc, sv, (gram_stamp, om_foot)),
+                    purpose_key=purpose_key,
+                    index=loaded_idx,
+                    long_term_cache=OrderedDict(),
+                    payload_cache=OrderedDict(),
+                )
+                _SNAPSHOT = loaded_snap
+                _BINDINGS.clear()
+                _BINDINGS[conn] = (dv, tc, sv, loaded_snap.stamp[3])
+                return loaded_snap, purpose_boost
 
         built = _build_snapshot(conn, core, db_id, max_bytes, purpose_key, purpose_keywords)
         _SNAPSHOT = built
+        _BINDINGS.clear()
+        if built is not None:
+            _BINDINGS[conn] = (built.stamp[0], built.stamp[1], built.stamp[2], built.stamp[3])
+            if snap_path is not None and hasattr(built.index, "save_snapshot"):
+                try:
+                    built.index.save_snapshot(str(snap_path), stamp_bytes)
+                except OSError:
+                    pass
         return built, purpose_boost
 
 
@@ -338,20 +430,48 @@ def _now_micros(now) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
-def _fetch_payloads_by_memory_id(conn: sqlite3.Connection, memory_ids: list[str]) -> dict[str, tuple[dict, int]]:
+def _fetch_payloads_by_memory_id(
+    conn: sqlite3.Connection,
+    memory_ids: list[str],
+    snap: _RamSnapshot | None = None,
+) -> dict[str, tuple[dict, int]]:
     by_id: dict[str, tuple[dict, int]] = {}
     ordered = list(dict.fromkeys(str(mid) for mid in memory_ids if mid))
     if not ordered:
         return by_id
-    for start in range(0, len(ordered), 400):
-        chunk = ordered[start : start + 400]
+    cache = snap.payload_cache if snap is not None else None
+    missing: list[str] = []
+    if cache is not None:
+        with _LOCK:
+            for mid in ordered:
+                hit = cache.get(mid)
+                if hit is not None:
+                    cache.move_to_end(mid)
+                    by_id[mid] = hit
+                else:
+                    missing.append(mid)
+    else:
+        missing = ordered
+    fetched: dict[str, tuple[dict, int]] = {}
+    for start in range(0, len(missing), 400):
+        chunk = missing[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
         for row in conn.execute(
             f"SELECT memory_id, data_json FROM operational_memory WHERE memory_id IN ({placeholders})",
             chunk,
         ):
             raw = row[1]
-            by_id[str(row[0])] = (json.loads(raw), len(raw))
+            entry = (json.loads(raw), len(raw))
+            mid = str(row[0])
+            by_id[mid] = entry
+            fetched[mid] = entry
+    if cache is not None and fetched:
+        with _LOCK:
+            for mid, entry in fetched.items():
+                cache[mid] = entry
+                cache.move_to_end(mid)
+            while len(cache) > PAYLOAD_CACHE_LIMIT:
+                cache.popitem(last=False)
     return by_id
 
 
@@ -391,6 +511,8 @@ def search_memory_ram(
     from vector_lake import governance_store as store
 
     if not windows or any(top_k < 0 for top_k, _, _ in windows):
+        return None
+    if _has_non_ascii_cased(terms):
         return None
     if not any(top_k > 0 for top_k, _, _ in windows):
         return [[] for _ in windows]
@@ -460,7 +582,17 @@ def search_memory_ram(
     for candidates in win_candidates:
         for mid, _ in candidates:
             needed_ids.append(mid)
-    payloads = _fetch_payloads_by_memory_id(conn, needed_ids) if needed_ids else {}
+    payloads = _fetch_payloads_by_memory_id(conn, needed_ids, snap=snap) if needed_ids else {}
+
+    precomputed_current: dict[str, tuple[dict, int]] | None = None
+    if len(windows) > 1 and payloads:
+        pv = store.get_purpose_vectors()
+        effective_now = now or store._memory_now()
+        precomputed_current = {
+            mid: (store._current_memory(item, effective_now, _purpose_vectors=pv), raw_len)
+            for mid, (item, raw_len) in payloads.items()
+        }
+    active_payloads = precomputed_current if precomputed_current is not None else payloads
 
     if fact_entity is not None:
         from vector_lake.page_index_projection import _memory_matches_entity
@@ -477,7 +609,7 @@ def search_memory_ram(
         if fact_entity is not None:
             aligned_ids: list[str] = []
             for mid, needs_check in candidates:
-                entry = payloads.get(mid)
+                entry = active_payloads.get(mid)
                 if entry is None:
                     continue
                 item, _ = entry
@@ -489,7 +621,7 @@ def search_memory_ram(
             ordered_items = []
             window_bytes = 0
             for mid in pool_ids:
-                entry = payloads.get(mid)
+                entry = active_payloads.get(mid)
                 if entry is None:
                     continue
                 item, raw_len = entry
@@ -501,15 +633,15 @@ def search_memory_ram(
             ordered_items = []
             window_bytes = 0
             for mid, _ in candidates:
-                if mid not in seen and mid in payloads:
+                if mid not in seen and mid in active_payloads:
                     seen.add(mid)
-                    item, raw_len = payloads[mid]
+                    item, raw_len = active_payloads[mid]
                     ordered_items.append(item)
                     window_bytes += raw_len
             for mid in dyn_ids:
-                if mid not in seen and mid in payloads:
+                if mid not in seen and mid in active_payloads:
                     seen.add(mid)
-                    item, raw_len = payloads[mid]
+                    item, raw_len = active_payloads[mid]
                     ordered_items.append(item)
                     window_bytes += raw_len
 
@@ -522,6 +654,7 @@ def search_memory_ram(
             df=df_map,
             total=resolved_total,
             now=now,
+            _precomputed_current=precomputed_current is not None,
         )
         if display_groups:
             scored = store._aggregate_memory_display(scored, orig_k)

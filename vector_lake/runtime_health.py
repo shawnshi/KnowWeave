@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
 from vector_lake.node_vocabulary import NON_NODE_WIKI_FILES
 
 log = logging.getLogger("vector-lake-runtime-health")
+_INDEX_KEYS_LOCK = threading.Lock()
+_INDEX_KEYS_CACHE: dict = {"stamp": None, "keys": None}
 
 # The wiki key set must be read fresh on every health assessment.  The cache that
 # used to live here was memoised on the containing directory's
@@ -34,6 +37,8 @@ def _parse_dt(value: Any):
 def assess_runtime_health(
     max_watchdog_age_seconds: int = 120,
     deep_projection_checks: bool = False,
+    *,
+    write_gate_only: bool = False,
 ) -> dict[str, Any]:
     """Classify runtime conditions as hard blockers vs. repairable degradation.
 
@@ -55,6 +60,17 @@ def assess_runtime_health(
     warnings: list[str] = []
     detail: dict[str, Any] = {}
 
+    def _safe_env_int(name: str, default: int | str, minimum: int = 1) -> int:
+        fallback = max(minimum, int(default))
+        raw = os.environ.get(name)
+        if raw is None or not str(raw).strip():
+            return fallback
+        try:
+            return max(minimum, int(str(raw).strip()))
+        except (ValueError, TypeError):
+            warnings.append(f"invalid_env_int:{name}")
+            return fallback
+
     try:
         db_path = get_db_path()
         # Unconditionally: this check runs *before* the mutation coordinator calls ``init_db``, and
@@ -64,7 +80,7 @@ def assess_runtime_health(
         init_db()
         conn = get_connection()
     except Exception as exc:
-        return {"ok": False, "issues": [f"database_unavailable:{exc}"], "warnings": [], "detail": {}}
+        return {"ok": False, "hard_ok": False, "issues": [f"database_unavailable:{exc}"], "degraded": [], "warnings": [], "detail": {}}
 
     detail["db_path"] = str(db_path)
 
@@ -93,7 +109,7 @@ def assess_runtime_health(
             degraded.append(message)
         else:
             issues.append(message)
-    max_backlog = max(1, int(os.environ.get("VECTOR_LAKE_OUTBOX_MAX_BACKLOG", "2000")))
+    max_backlog = _safe_env_int("VECTOR_LAKE_OUTBOX_MAX_BACKLOG", "2000", minimum=1)
     pending_backlog = outbox_counts.get("pending", 0) + outbox_counts.get("processing", 0)
     detail["outbox_backlog"] = pending_backlog
     if pending_backlog > max_backlog:
@@ -110,122 +126,110 @@ def assess_runtime_health(
     if oldest_pending_dt is not None:
         pending_age = max(0, int((datetime.now(timezone.utc) - oldest_pending_dt).total_seconds()))
         detail["oldest_pending_outbox_age_seconds"] = pending_age
-        max_pending_age = max(1, int(os.environ.get("VECTOR_LAKE_OUTBOX_MAX_PENDING_AGE_SECONDS", "300")))
+        max_pending_age = _safe_env_int("VECTOR_LAKE_OUTBOX_MAX_PENDING_AGE_SECONDS", "300", minimum=1)
         if pending_age > max_pending_age:
             degraded.append(f"mutation_outbox_stalled:{pending_age}s")
 
-    # Write-lock contention telemetry: SQLite cannot name the holder, so a stalled holder
-    # used to look identical to an idle system.  A recent timeout/collision is surfaced
-    # here (with the caller that hit it) so a wedge is visible without hand-forensics.
-    contention_path = get_meta_dir() / "runtime" / "write_lock_contention.json"
-    if contention_path.exists():
-        try:
-            contention = json.loads(contention_path.read_text(encoding="utf-8"))
-            last = contention.get("last") if isinstance(contention, dict) else None
-            last_dt = _parse_dt((last or {}).get("at")) if isinstance(last, dict) else None
-            if last_dt is not None:
-                contention_age = max(0, int((datetime.now(timezone.utc) - last_dt).total_seconds()))
-                detail["write_lock_contention"] = {
-                    "age_seconds": contention_age,
-                    "outcome": last.get("outcome"),
-                    "caller": last.get("caller"),
-                    "attempts": last.get("attempts"),
-                    "waited_seconds": last.get("waited_seconds"),
-                }
-                window = max(60, int(os.environ.get("VECTOR_LAKE_WRITE_LOCK_CONTENTION_WINDOW_SECONDS", "600")))
-                if contention_age <= window:
-                    degraded.append(
-                        f"db_write_lock_contention:{last.get('outcome')}"
-                        f"@{contention_age}s by {last.get('caller')}"
-                    )
-        except (OSError, json.JSONDecodeError):
-            pass
+    if not write_gate_only:
+        contention_path = get_meta_dir() / "runtime" / "write_lock_contention.json"
+        if contention_path.exists():
+            try:
+                contention = json.loads(contention_path.read_text(encoding="utf-8"))
+                last = contention.get("last") if isinstance(contention, dict) else None
+                last_dt = _parse_dt((last or {}).get("at")) if isinstance(last, dict) else None
+                if last_dt is not None:
+                    contention_age = max(0, int((datetime.now(timezone.utc) - last_dt).total_seconds()))
+                    detail["write_lock_contention"] = {
+                        "age_seconds": contention_age,
+                        "outcome": last.get("outcome"),
+                        "caller": last.get("caller"),
+                        "attempts": last.get("attempts"),
+                        "waited_seconds": last.get("waited_seconds"),
+                    }
+                    window = _safe_env_int("VECTOR_LAKE_WRITE_LOCK_CONTENTION_WINDOW_SECONDS", "600", minimum=60)
+                    if contention_age <= window:
+                        degraded.append(
+                            f"db_write_lock_contention:{last.get('outcome')}"
+                            f"@{contention_age}s by {last.get('caller')}"
+                        )
+            except (OSError, json.JSONDecodeError):
+                pass
 
-    # Host-side ingest runner: the runtime cannot consume its own ingest packets (the
-    # task packet's cost_boundary forbids model calls in-process), so "nothing is
-    # consuming ingest" is a real operational state.  It stayed invisible for six days
-    # once.  Reported as degradation, never as a write-blocking fault.
-    # A host-side process the runtime does not own: surfacing its absence is important
-    # (a six-day ingest stall once stayed invisible), but it must not flip ``ok`` for a
-    # runtime that is healthy on its own terms.  Strict mode promotes it to degradation.
-    runner_advisories: list[str] = []
-    runner_path = get_meta_dir() / "runtime" / "runner_status.json"
-    runner_expected = os.environ.get("VECTOR_LAKE_RUNNER_EXPECTED", "1") != "0"
-    if runner_path.exists():
-        try:
-            runner = json.loads(runner_path.read_text(encoding="utf-8"))
-            runner_dt = _parse_dt(runner.get("updated_at"))
-            runner_age = (
-                max(0, int((datetime.now(timezone.utc) - runner_dt).total_seconds()))
-                if runner_dt is not None else None
-            )
-            totals = runner.get("totals")
-            detail["runner"] = {
-                "status": runner.get("status"),
-                "age_seconds": runner_age,
-                "shadow": runner.get("shadow"),
-                "model_command": runner.get("model_command"),
-                "totals": runner.get("totals"),
-                "last_error": runner.get("last_error"),
-                "outcomes": {
-                    key: totals.get(key) if isinstance(totals, dict) else None
-                    for key in ("published", "content-rejected", "duplicate-closed", "missing-source-closed")
-                },
-                # Global outbox work, not a per-job receipt or proof that vectors are current.
-                "projection_outbox_pending": pending_backlog,
-                "projection_outbox_failed": outbox_counts.get("failed", 0),
-                "backend": runner.get("backend"),
-                "timings": runner.get("timings"),
-            }
-            backend_state = runner.get("backend")
-            if isinstance(backend_state, dict) and backend_state.get("status") in {"open", "cooldown"}:
-                runner_advisories.append(f"runner_backend_paused:{backend_state['status']}")
-            stale_after = max(60, int(os.environ.get("VECTOR_LAKE_RUNNER_STALE_SECONDS", "2400")))
-            if runner_age is None or runner_age > stale_after:
-                runner_advisories.append(
-                    f"runner_stalled:{runner_age if runner_age is not None else 'unknown'}s")
-            elif int(runner.get("consecutive_failures") or 0) > 0:
-                runner_advisories.append(f"runner_failing:{runner.get('consecutive_failures')}")
-        except (OSError, json.JSONDecodeError):
-            runner_advisories.append("runner_status_unreadable")
-    elif runner_expected:
-        runner_advisories.append("runner_absent")
-
-    # Supervisor for the resident runner.  Distinguishes "the runner died and is being
-    # restarted" (supervised, recoverable) from "no runner exists at all" above.
-    supervisor_path = get_meta_dir() / "runtime" / "runner_supervisor.json"
-    if supervisor_path.exists():
-        try:
-            supervisor = json.loads(supervisor_path.read_text(encoding="utf-8"))
-            supervisor_dt = _parse_dt(supervisor.get("updated_at"))
-            supervisor_age = (
-                max(0, int((datetime.now(timezone.utc) - supervisor_dt).total_seconds()))
-                if supervisor_dt is not None else None
-            )
-            detail["runner_supervisor"] = {
-                "status": supervisor.get("status"),
-                "age_seconds": supervisor_age,
-                "child_pid": supervisor.get("child_pid"),
-                "restarts": supervisor.get("restarts"),
-                "reason": supervisor.get("reason"),
-            }
-            supervisor_state = str(supervisor.get("status") or "")
-            supervisor_stale = max(60, int(os.environ.get("VECTOR_LAKE_RUNNER_STALE_SECONDS", "2400")))
-            if supervisor_state == "failed":
-                runner_advisories.append(f"runner_supervisor_failed:{supervisor.get('reason')}")
-            elif supervisor_age is None or supervisor_age > supervisor_stale:
-                runner_advisories.append(
-                    f"runner_supervisor_stalled:{supervisor_age if supervisor_age is not None else 'unknown'}s"
+        runner_advisories: list[str] = []
+        runner_path = get_meta_dir() / "runtime" / "runner_status.json"
+        runner_expected = os.environ.get("VECTOR_LAKE_RUNNER_EXPECTED", "1") != "0"
+        if runner_path.exists():
+            try:
+                runner = json.loads(runner_path.read_text(encoding="utf-8"))
+                runner_dt = _parse_dt(runner.get("updated_at"))
+                runner_age = (
+                    max(0, int((datetime.now(timezone.utc) - runner_dt).total_seconds()))
+                    if runner_dt is not None else None
                 )
-            elif supervisor_state == "restarting" and int(supervisor.get("restarts") or 0) > 1:
-                runner_advisories.append(f"runner_restarts:{supervisor.get('restarts')}")
-        except (OSError, json.JSONDecodeError):
-            runner_advisories.append("runner_supervisor_status_unreadable")
-    if runner_advisories:
-        if os.environ.get("VECTOR_LAKE_RUNNER_STRICT", "0") == "1":
-            degraded.extend(runner_advisories)
-        else:
-            warnings.extend(runner_advisories)
+                totals = runner.get("totals")
+                detail["runner"] = {
+                    "status": runner.get("status"),
+                    "age_seconds": runner_age,
+                    "shadow": runner.get("shadow"),
+                    "model_command": runner.get("model_command"),
+                    "totals": runner.get("totals"),
+                    "last_error": runner.get("last_error"),
+                    "outcomes": {
+                        key: totals.get(key) if isinstance(totals, dict) else None
+                        for key in ("published", "content-rejected", "duplicate-closed", "missing-source-closed")
+                    },
+                    "projection_outbox_pending": pending_backlog,
+                    "projection_outbox_failed": outbox_counts.get("failed", 0),
+                    "backend": runner.get("backend"),
+                    "timings": runner.get("timings"),
+                }
+                backend_state = runner.get("backend")
+                if isinstance(backend_state, dict) and backend_state.get("status") in {"open", "cooldown"}:
+                    runner_advisories.append(f"runner_backend_paused:{backend_state['status']}")
+                stale_after = _safe_env_int("VECTOR_LAKE_RUNNER_STALE_SECONDS", "2400", minimum=60)
+                if runner_age is None or runner_age > stale_after:
+                    runner_advisories.append(
+                        f"runner_stalled:{runner_age if runner_age is not None else 'unknown'}s")
+                elif int(runner.get("consecutive_failures") or 0) > 0:
+                    runner_advisories.append(f"runner_failing:{runner.get('consecutive_failures')}")
+            except (OSError, json.JSONDecodeError):
+                runner_advisories.append("runner_status_unreadable")
+        elif runner_expected:
+            runner_advisories.append("runner_absent")
+
+        supervisor_path = get_meta_dir() / "runtime" / "runner_supervisor.json"
+        if supervisor_path.exists():
+            try:
+                supervisor = json.loads(supervisor_path.read_text(encoding="utf-8"))
+                supervisor_dt = _parse_dt(supervisor.get("updated_at"))
+                supervisor_age = (
+                    max(0, int((datetime.now(timezone.utc) - supervisor_dt).total_seconds()))
+                    if supervisor_dt is not None else None
+                )
+                detail["runner_supervisor"] = {
+                    "status": supervisor.get("status"),
+                    "age_seconds": supervisor_age,
+                    "child_pid": supervisor.get("child_pid"),
+                    "restarts": supervisor.get("restarts"),
+                    "reason": supervisor.get("reason"),
+                }
+                supervisor_state = str(supervisor.get("status") or "")
+                supervisor_stale = _safe_env_int("VECTOR_LAKE_RUNNER_STALE_SECONDS", "2400", minimum=60)
+                if supervisor_state == "failed":
+                    runner_advisories.append(f"runner_supervisor_failed:{supervisor.get('reason')}")
+                elif supervisor_age is None or supervisor_age > supervisor_stale:
+                    runner_advisories.append(
+                        f"runner_supervisor_stalled:{supervisor_age if supervisor_age is not None else 'unknown'}s"
+                    )
+                elif supervisor_state == "restarting" and int(supervisor.get("restarts") or 0) > 1:
+                    runner_advisories.append(f"runner_restarts:{supervisor.get('restarts')}")
+            except (OSError, json.JSONDecodeError):
+                runner_advisories.append("runner_supervisor_status_unreadable")
+        if runner_advisories:
+            if os.environ.get("VECTOR_LAKE_RUNNER_STRICT", "0") == "1":
+                degraded.extend(runner_advisories)
+            else:
+                warnings.extend(runner_advisories)
 
     terminal_jobs = conn.execute(
         "SELECT COUNT(*) FROM jobs WHERE status = 'failed' AND retries >= 3"
@@ -246,14 +250,14 @@ def assess_runtime_health(
     awaiting_count = int(awaiting_row["count"] or 0)
     detail["awaiting_subagent_jobs"] = awaiting_count
     backlog_messages = []
-    max_awaiting = max(1, int(os.environ.get("VECTOR_LAKE_MAX_AWAITING_SUBAGENT_JOBS", "500")))
+    max_awaiting = _safe_env_int("VECTOR_LAKE_MAX_AWAITING_SUBAGENT_JOBS", "500", minimum=1)
     if awaiting_count > max_awaiting:
         backlog_messages.append(f"count={awaiting_count}")
     oldest_awaiting = _parse_dt(awaiting_row["oldest"])
     if oldest_awaiting is not None:
         awaiting_age = max(0, int((datetime.now(timezone.utc) - oldest_awaiting).total_seconds()))
         detail["oldest_awaiting_subagent_age_seconds"] = awaiting_age
-        max_age = max(60, int(os.environ.get("VECTOR_LAKE_MAX_AWAITING_SUBAGENT_AGE_SECONDS", "86400")))
+        max_age = _safe_env_int("VECTOR_LAKE_MAX_AWAITING_SUBAGENT_AGE_SECONDS", "86400", minimum=60)
         if awaiting_age > max_age:
             backlog_messages.append(f"oldest={awaiting_age}s")
     if backlog_messages:
@@ -290,95 +294,123 @@ def assess_runtime_health(
     else:
         warnings.append("watchdog_status_missing")
 
-    wiki_dir = get_wiki_dir()
-    wiki_keys = wiki_page_keys(wiki_dir, NON_NODE_WIKI_FILES) if wiki_dir.exists() else set()
-    canonical_keys = {
-        row["page_key"] for row in conn.execute(
-            "SELECT f_page_key AS page_key FROM entities "
-            "WHERE f_page_key IS NOT NULL"
-        )
-        if row["page_key"] and not str(row["page_key"]).startswith("System_")
-    }
     index_path = get_index_path()
     index_available = index_path.exists()
-    if index_path.exists():
+    index_keys: set[str] = set()
+    if index_available:
         try:
-            index_keys = {
-                key for key in json.loads(index_path.read_text(encoding="utf-8")).get("nodes", {})
-                if not str(key).startswith("System_")
-            }
+            st = index_path.stat()
+            cache_stamp = (str(index_path), st.st_mtime_ns, st.st_size)
+            cached_keys = None
+            with _INDEX_KEYS_LOCK:
+                if _INDEX_KEYS_CACHE.get("stamp") == cache_stamp and _INDEX_KEYS_CACHE.get("keys") is not None:
+                    cached_keys = set(_INDEX_KEYS_CACHE["keys"])
+            if cached_keys is not None:
+                index_keys = cached_keys
+            else:
+                loaded_from_proj = False
+                if st.st_size >= 512 * 1024:
+                    from vector_lake import page_index_projection
+                    if page_index_projection.projection_is_current():
+                        index_keys = {
+                            str(row[0])
+                            for row in conn.execute(
+                                "SELECT node_key FROM page_index_nodes WHERE node_key NOT LIKE 'System_%'"
+                            )
+                        }
+                        loaded_from_proj = True
+                if not loaded_from_proj:
+                    index_keys = {
+                        key for key in json.loads(index_path.read_text(encoding="utf-8")).get("nodes", {})
+                        if not str(key).startswith("System_")
+                    }
+                with _INDEX_KEYS_LOCK:
+                    _INDEX_KEYS_CACHE["stamp"] = cache_stamp
+                    _INDEX_KEYS_CACHE["keys"] = frozenset(index_keys)
         except Exception as exc:
             index_keys = set()
             issues.append(f"index_unreadable:{exc}")
     else:
-        index_keys = set()
         warnings.append("index_missing")
 
-    drift = {
-        "wiki": len(wiki_keys),
-        "index": len(index_keys),
-        "canonical": len(canonical_keys),
-        "missing_index": len(canonical_keys - index_keys) if index_available else 0,
-        "extra_index": len(index_keys - canonical_keys) if index_available else 0,
-        "missing_canonical": len(wiki_keys - canonical_keys),
-        "extra_canonical": len(canonical_keys - wiki_keys),
-    }
-    detail["projection_drift"] = drift
-    if any(drift[key] for key in ("missing_index", "extra_index", "missing_canonical", "extra_canonical")):
-        degraded.append(
-            "projection_drift:"
-            f"missing_index={drift['missing_index']},"
-            f"extra_index={drift['extra_index']},"
-            f"missing_canonical={drift['missing_canonical']},"
-            f"extra_canonical={drift['extra_canonical']}"
-        )
+    if not write_gate_only:
+        wiki_dir = get_wiki_dir()
+        wiki_keys = wiki_page_keys(wiki_dir, NON_NODE_WIKI_FILES) if wiki_dir.exists() else set()
+        canonical_keys = {
+            row["page_key"] for row in conn.execute(
+                "SELECT f_page_key AS page_key FROM entities "
+                "WHERE f_page_key IS NOT NULL"
+            )
+            if row["page_key"] and not str(row["page_key"]).startswith("System_")
+        }
+        drift = {
+            "wiki": len(wiki_keys),
+            "index": len(index_keys),
+            "canonical": len(canonical_keys),
+            "missing_index": len(canonical_keys - index_keys) if index_available else 0,
+            "extra_index": len(index_keys - canonical_keys) if index_available else 0,
+            "missing_canonical": len(wiki_keys - canonical_keys),
+            "extra_canonical": len(canonical_keys - wiki_keys),
+        }
+        detail["projection_drift"] = drift
+        if any(drift[key] for key in ("missing_index", "extra_index", "missing_canonical", "extra_canonical")):
+            degraded.append(
+                "projection_drift:"
+                f"missing_index={drift['missing_index']},"
+                f"extra_index={drift['extra_index']},"
+                f"missing_canonical={drift['missing_canonical']},"
+                f"extra_canonical={drift['extra_canonical']}"
+            )
 
-    # The page index projection feeds query reads.  Reporting it here is what
-    # keeps a dropped eager refresh from being invisible: the writer records the
-    # failure in a marker, readers silently fall back to index.json, and without
-    # this line the only symptom would be slower queries.  Repairable and never
-    # blocking -- the repair is a write, and readers still answer from the file.
-    try:
-        from vector_lake import page_index_projection
+        try:
+            from vector_lake import page_index_projection
 
-        stamp = page_index_projection.index_file_stamp()
-        if stamp is not None:
-            state = page_index_projection.projection_state() or {}
-            marker = page_index_projection.projection_stale()
-            detail["page_index_projection"] = {
-                "current": page_index_projection.projection_is_current(),
-                "index_stamp": list(stamp),
-                "recorded_stamp": [state.get("index_mtime"), state.get("index_size")],
-                "edge_count": state.get("edge_count"),
-                "recorded_at": state.get("updated_at"),
-                "writer_failure": (marker or {}).get("reason"),
-            }
-            if not page_index_projection.projection_is_current():
-                behind = (
-                    "page_index_projection_behind:"
-                    f"recorded={state.get('index_mtime')}/{state.get('index_size')} "
-                    f"file={stamp[0]}/{stamp[1]}"
-                )
-                if marker:
-                    behind += f"; writer failure: {marker.get('reason')}"
-                degraded.append(behind)
-            elif marker is not None:
-                degraded.append(f"page_index_projection_stale_marker:{marker.get('reason')}")
-    except Exception as exc:  # noqa: BLE001 - a health probe must not fail the assessment
-        warnings.append(f"page_index_projection_probe_failed:{type(exc).__name__}")
+            stamp = page_index_projection.index_file_stamp()
+            if stamp is not None:
+                state = page_index_projection.projection_state() or {}
+                marker = page_index_projection.projection_stale()
+                detail["page_index_projection"] = {
+                    "current": page_index_projection.projection_is_current(),
+                    "index_stamp": list(stamp),
+                    "recorded_stamp": [state.get("index_mtime"), state.get("index_size")],
+                    "edge_count": state.get("edge_count"),
+                    "recorded_at": state.get("updated_at"),
+                    "writer_failure": (marker or {}).get("reason"),
+                }
+                if not page_index_projection.projection_is_current():
+                    behind = (
+                        "page_index_projection_behind:"
+                        f"recorded={state.get('index_mtime')}/{state.get('index_size')} "
+                        f"file={stamp[0]}/{stamp[1]}"
+                    )
+                    if marker:
+                        behind += f"; writer failure: {marker.get('reason')}"
+                    degraded.append(behind)
+                elif marker is not None:
+                    degraded.append(f"page_index_projection_stale_marker:{marker.get('reason')}")
+        except Exception as exc:  # noqa: BLE001 - a health probe must not fail the assessment
+            warnings.append(f"page_index_projection_probe_failed:{type(exc).__name__}")
 
     strict_timeline_parity = os.environ.get("VECTOR_LAKE_TIMELINE_PARITY_BLOCKING") == "1"
     if deep_projection_checks or strict_timeline_parity:
-        from vector_lake.tool_timeline import timeline_projection_parity
+        from vector_lake.tool_timeline import timeline_projection_health
 
-        timeline_drift = timeline_projection_parity()
+        timeline_health = timeline_projection_health()
+        timeline_drift = {
+            "canonical": timeline_health["canonical"],
+            "projection": timeline_health["projection"],
+            "missing": timeline_health["missing"],
+            "extra": timeline_health["extra"],
+        }
         detail["timeline_projection_drift"] = timeline_drift
-        if timeline_drift["missing"] or timeline_drift["extra"]:
+        payload_mismatches = int(timeline_health.get("payload_mismatches", 0) or 0)
+        if timeline_drift["missing"] or timeline_drift["extra"] or payload_mismatches:
             # Always repairable: a timeline rebuild is a write, so blocking here
             # would prevent the only available remedy.
             degraded.append(
                 "timeline_projection_drift:"
                 f"missing={timeline_drift['missing']},extra={timeline_drift['extra']}"
+                + (f",payload_mismatches={payload_mismatches}" if payload_mismatches else "")
             )
 
         # The surfaces that point *at* claims had no reader that would notice a dead pointer:
@@ -426,7 +458,7 @@ def enforce_runtime_write_health(validation_mode: str = "full", *, target_filena
         return
     if validation_mode == "schema":
         return
-    health = assess_runtime_health()
+    health = assess_runtime_health(write_gate_only=True)
     if health.get("degraded"):
         log.warning("Runtime degradation (non-blocking): %s", "; ".join(health["degraded"]))
     issues = list(health.get("issues") or [])

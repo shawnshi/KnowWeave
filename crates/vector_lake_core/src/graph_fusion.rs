@@ -1,6 +1,17 @@
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+fn cmp_desc_nan_last(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => b.total_cmp(&a),
+    }
+}
 
 /// 快速 Personalized PageRank (PPR) 随机游走
 /// 严格对齐 `tool_search.py` 的算法公式
@@ -18,11 +29,22 @@ pub fn fast_personalized_pagerank(
             return Vec::new();
         }
 
-        let alpha_val = alpha.unwrap_or(0.85);
+        let raw_alpha = alpha.unwrap_or(0.85);
+        let alpha_val = if raw_alpha.is_finite() {
+            raw_alpha.clamp(0.0, 1.0)
+        } else {
+            0.85
+        };
         let step_count = steps.unwrap_or(2);
         let seed_set: HashSet<String> = seed_keys.iter().cloned().collect();
         let num_seeds = seed_set.len() as f64;
         let restart_mass = (1.0 - alpha_val) / num_seeds;
+        let mut seeds_in_adj: Vec<String> = seed_set
+            .iter()
+            .filter(|s| adj.contains_key(*s))
+            .cloned()
+            .collect();
+        seeds_in_adj.sort();
 
         let mut ppr_scores: HashMap<String, f64> = HashMap::with_capacity(seed_set.len());
         for seed in &seed_set {
@@ -43,28 +65,41 @@ pub fn fast_personalized_pagerank(
             let mut sorted_nodes: Vec<String> = ppr_scores.keys().cloned().collect();
             sorted_nodes.sort();
 
+            let mut dangling_mass = 0.0f64;
             for node in &sorted_nodes {
                 let current_score = ppr_scores[node];
                 if let Some(neighbors) = adj.get(node) {
-                    let total_weight: f64 = neighbors.iter().map(|(_, w)| *w).sum();
-                    if total_weight <= 0.0 {
+                    let total_weight: f64 = neighbors
+                        .iter()
+                        .filter(|(_, w)| w.is_finite() && *w > 0.0)
+                        .map(|(_, w)| *w)
+                        .sum();
+                    if total_weight <= 0.0 || !total_weight.is_finite() {
+                        dangling_mass += current_score;
                         continue;
                     }
                     for (neighbor, w) in neighbors {
+                        if !w.is_finite() || *w <= 0.0 {
+                            continue;
+                        }
                         let mass = alpha_val * current_score * (w / total_weight);
                         *next_scores.entry(neighbor.clone()).or_insert(0.0) += mass;
                     }
+                } else {
+                    dangling_mass += current_score;
+                }
+            }
+            if dangling_mass > 0.0 && !seeds_in_adj.is_empty() {
+                let share = alpha_val * dangling_mass / (seeds_in_adj.len() as f64);
+                for s in &seeds_in_adj {
+                    *next_scores.entry(s.clone()).or_insert(0.0) += share;
                 }
             }
             ppr_scores = next_scores;
         }
 
         let mut result: Vec<(String, f64)> = ppr_scores.into_iter().collect();
-        result.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        result.sort_by(|a, b| cmp_desc_nan_last(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
         result
     })
 }
@@ -119,7 +154,9 @@ impl PprIndex {
             let mut total = 0.0f64;
             for (target, weight) in neighbors {
                 list.push((index_of[target], *weight));
-                total += *weight;
+                if weight.is_finite() && *weight > 0.0 {
+                    total += *weight;
+                }
             }
             edges[i] = list;
             row_sum[i] = total;
@@ -164,7 +201,12 @@ pub fn prepared_personalized_pagerank(
             return Vec::new();
         }
 
-        let alpha_val = alpha.unwrap_or(0.85);
+        let raw_alpha = alpha.unwrap_or(0.85);
+        let alpha_val = if raw_alpha.is_finite() {
+            raw_alpha.clamp(0.0, 1.0)
+        } else {
+            0.85
+        };
         let step_count = steps.unwrap_or(2);
         let seed_set: HashSet<&String> = seed_keys.iter().collect();
         let num_seeds = seed_set.len() as f64;
@@ -189,17 +231,26 @@ pub fn prepared_personalized_pagerank(
         let mut seed_mask = vec![false; node_count];
         let mut cur = vec![0.0f64; node_count];
         let mut cur_present = vec![false; node_count];
+        let mut seeds_in_adj: Vec<usize> = Vec::new();
+        let mut unknown_seed_count: usize = 0;
         for seed in &seed_set {
             if let Some(&i) = index.index_of.get(seed.as_str()) {
-                seed_mask[i as usize] = true;
-                cur[i as usize] = 1.0 / num_seeds;
-                cur_present[i as usize] = true;
+                let idx = i as usize;
+                seed_mask[idx] = true;
+                cur[idx] = 1.0 / num_seeds;
+                cur_present[idx] = true;
+                if index.in_adj[idx] {
+                    seeds_in_adj.push(idx);
+                }
+            } else {
+                unknown_seed_count += 1;
             }
         }
+        seeds_in_adj.sort_unstable();
 
         let mut next = vec![0.0f64; node_count];
         let mut next_present = vec![false; node_count];
-        for _ in 0..step_count {
+        for step_idx in 0..step_count {
             for i in 0..node_count {
                 next[i] = if index.in_adj[i] && seed_mask[i] {
                     restart_mass
@@ -208,20 +259,36 @@ pub fn prepared_personalized_pagerank(
                 };
                 next_present[i] = index.in_adj[i];
             }
+            let mut dangling_mass = 0.0f64;
             for i in 0..node_count {
-                // 旧实现只遍历上一轮键集里的节点；分数为零仍会处理，因为邻居会被插入。
                 if !cur_present[i] {
                     continue;
                 }
                 let score = cur[i];
                 let total = index.row_sum[i];
-                if total <= 0.0 {
+                if !index.in_adj[i] || total <= 0.0 || !total.is_finite() {
+                    dangling_mass += score;
                     continue;
                 }
                 for (target, weight) in &index.edges[i] {
+                    if !weight.is_finite() || *weight <= 0.0 {
+                        continue;
+                    }
                     let j = *target as usize;
                     next[j] += alpha_val * score * (weight / total);
                     next_present[j] = true;
+                }
+            }
+            if step_idx == 0 && unknown_seed_count > 0 {
+                let unknown_score = 1.0 / num_seeds;
+                for _ in 0..unknown_seed_count {
+                    dangling_mass += unknown_score;
+                }
+            }
+            if dangling_mass > 0.0 && !seeds_in_adj.is_empty() {
+                let share = alpha_val * dangling_mass / (seeds_in_adj.len() as f64);
+                for &idx in &seeds_in_adj {
+                    next[idx] += share;
                 }
             }
             std::mem::swap(&mut cur, &mut next);
@@ -234,11 +301,7 @@ pub fn prepared_personalized_pagerank(
                 result.push((index.nodes[i].clone(), cur[i]));
             }
         }
-        result.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        result.sort_by(|a, b| cmp_desc_nan_last(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
         result
     })
 }
@@ -250,24 +313,27 @@ pub fn fast_reciprocal_rank_fusion(
     py: Python<'_>,
     ranked_lists: Vec<Vec<String>>,
     k: Option<f64>,
-) -> Vec<(String, f64)> {
-    py.detach(move || {
-        let rrf_k = k.unwrap_or(60.0);
+) -> PyResult<Vec<(String, f64)>> {
+    let rrf_k = k.unwrap_or(60.0);
+    if !rrf_k.is_finite() || rrf_k < 0.0 {
+        return Err(PyValueError::new_err("RRF k must be finite and non-negative"));
+    }
+    Ok(py.detach(move || {
         let mut scores: HashMap<String, f64> = HashMap::new();
 
         for list in ranked_lists {
+            let mut seen: HashSet<String> = HashSet::with_capacity(list.len());
             for (rank, key) in list.into_iter().enumerate() {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
                 let contribution = 1.0 / (rrf_k + rank as f64 + 1.0);
                 *scores.entry(key).or_insert(0.0) += contribution;
             }
         }
 
         let mut out: Vec<(String, f64)> = scores.into_iter().collect();
-        out.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        out.sort_by(|a, b| cmp_desc_nan_last(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
         out
-    })
+    }))
 }

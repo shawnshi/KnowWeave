@@ -1,3 +1,4 @@
+import math
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -47,7 +48,16 @@ def infer_claim_validity(claim: dict, now=None) -> dict:
     valid_to = _parse_dt(claim.get("valid_to"))
     review_after = _parse_dt(claim.get("review_after"))
     freshness_tier = str(claim.get("freshness_tier", "unknown")).lower()
-    confidence = float(claim.get("confidence", 0) or 0)
+    raw_confidence = claim.get("confidence", 0)
+    if isinstance(raw_confidence, bool) or raw_confidence is None:
+        confidence = 0.0
+    else:
+        try:
+            confidence = float(raw_confidence)
+        except (TypeError, ValueError):
+            confidence = 0.0
+    if not math.isfinite(confidence):
+        confidence = 0.0
     status = str(claim.get("status", "Active")).lower()
     evidence_count = len(claim.get("evidence_ids", []))
     contradictions = len(claim.get("contradicts", []))
@@ -106,7 +116,10 @@ def establishment_key(created, identity) -> tuple:
     (page frontmatter), so the same duplicate pair resolves to the same survivor
     whichever path handles it.
     """
-    return (str(created or "") or "\uffff", str(identity or ""))
+    parsed = _parse_dt(created)
+    if parsed is None:
+        return (1, 0.0, str(identity or ""))
+    return (0, parsed.timestamp(), str(identity or ""))
 
 
 def _establishment_key(entity: dict) -> tuple:

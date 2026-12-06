@@ -45,21 +45,34 @@ def _replace_resolved_links(content: str, old_key: str, new_key: str, old_core: 
         if protected[index] or char not in {'`', '"', "'", "“", "‘"}:
             index += 1
             continue
-        if char != "`" and index > 0 and content[index - 1].isalnum():
+        if char != "`" and index > 0 and (
+            content[index - 1].isalnum() or content[index - 1] in {")", "]", '"', "”", "’"}
+        ):
             index += 1
             continue
         end = index + 1
+        if char == "'" and end + 1 < len(content) and content[end].isdigit() and content[end + 1].isdigit():
+            index += 1
+            continue
         if char == "`":
             while end < len(content) and content[end] == "`":
                 end += 1
         delimiter = content[index:end] if char == "`" else {"“": "”", "‘": "’"}.get(char, char)
-        closing = content.find(delimiter, end)
+        line_end = content.find("\n", end)
+        limit = len(content) if (char != "'" or line_end == -1) else line_end
+        closing = content.find(delimiter, end, limit) if char == "'" else content.find(delimiter, end)
         while closing >= 0:
             preceding = content[:closing]
             if (len(preceding) - len(preceding.rstrip("\\"))) % 2 == 0:
                 break
-            closing = content.find(delimiter, closing + len(delimiter))
-        finish = closing + len(delimiter) if closing >= 0 else len(content)
+            closing = content.find(delimiter, closing + len(delimiter), limit) if char == "'" else content.find(delimiter, closing + len(delimiter))
+        if closing < 0:
+            if char == "'":
+                index += 1
+                continue
+            finish = len(content)
+        else:
+            finish = closing + len(delimiter)
         protected[index:finish] = [True] * (finish - index)
         index = finish
 
@@ -152,9 +165,74 @@ def rename_vector_lake_entity(old_name: str, new_name: str, dry_run: bool = True
         frontmatter["title"] = new_core
     aliases = frontmatter.get("aliases") or []
     aliases = [aliases] if isinstance(aliases, str) else list(aliases)
-    if old_core not in aliases:
-        aliases.append(old_core)
+    for alias in (old_core, old_key):
+        if alias and alias not in aliases:
+            aliases.append(alias)
     frontmatter["aliases"] = aliases
+
+    def _rewrite_fm_ref(raw_ref: str) -> str | None:
+        text = str(raw_ref or "").strip()
+        if not text:
+            return None
+        if text.startswith("[[") and text.endswith("]]"):
+            inner = text[2:-2]
+            target_part, sep, rest = inner.partition("|")
+            base, hash_sep, frag = target_part.partition("#")
+            clean = base.removesuffix(".md").strip()
+            if resolve_link_target(clean, link_map, unique_cores) == old_key or clean == old_key:
+                new_inner = f"{new_key}{hash_sep}{frag}{sep}{rest}"
+                return f"[[{new_inner}]]"
+            return None
+        if text.lower().startswith("raw/") or "/" in text:
+            return None
+        base, hash_sep, frag = text.partition("#")
+        suffix = ".md" if base.endswith(".md") else ""
+        clean = base.removesuffix(".md").strip()
+        if resolve_link_target(clean, link_map, unique_cores) == old_key or clean == old_key:
+            return f"{new_key}{suffix}{hash_sep}{frag}"
+        return None
+
+    def _rewrite_frontmatter_targets(fm: dict) -> bool:
+        changed = False
+        if not isinstance(fm, dict):
+            return False
+        edges = fm.get("tension_edges")
+        if isinstance(edges, list):
+            for edge in edges:
+                if isinstance(edge, dict) and edge.get("target") is not None:
+                    updated_target = _rewrite_fm_ref(str(edge.get("target")))
+                    if updated_target is not None:
+                        edge["target"] = updated_target
+                        changed = True
+        rels = fm.get("relations")
+        if isinstance(rels, list):
+            for idx, rel in enumerate(rels):
+                if isinstance(rel, dict) and rel.get("target") is not None:
+                    updated_target = _rewrite_fm_ref(str(rel.get("target")))
+                    if updated_target is not None:
+                        rel["target"] = updated_target
+                        changed = True
+                elif isinstance(rel, str):
+                    updated_target = _rewrite_fm_ref(rel)
+                    if updated_target is not None:
+                        rels[idx] = updated_target
+                        changed = True
+        srcs = fm.get("sources")
+        if isinstance(srcs, str):
+            updated_src = _rewrite_fm_ref(srcs)
+            if updated_src is not None:
+                fm["sources"] = updated_src
+                changed = True
+        elif isinstance(srcs, list):
+            for idx, src in enumerate(srcs):
+                if isinstance(src, str):
+                    updated_src = _rewrite_fm_ref(src)
+                    if updated_src is not None:
+                        srcs[idx] = updated_src
+                        changed = True
+        return changed
+
+    _rewrite_frontmatter_targets(frontmatter)
 
     def replace(content):
         return _replace_resolved_links(content, old_key, new_key, old_core, link_map, unique_cores)
@@ -167,7 +245,11 @@ def rename_vector_lake_entity(old_name: str, new_name: str, dry_run: bool = True
     for key, content in contents.items():
         if key == old_key:
             continue
-        replaced = replace(content)
+        peer_fm, peer_body = split_frontmatter(content)
+        if _rewrite_frontmatter_targets(peer_fm):
+            replaced = "---\n" + yaml.safe_dump(peer_fm, allow_unicode=True, sort_keys=False) + "---\n" + replace(peer_body)
+        else:
+            replaced = replace(content)
         if replaced != content:
             mutations.append({"filename": f"{key}.md", "content": replaced, "expected_version": versions.get(key, "")})
     updated_files = len(mutations) - 2

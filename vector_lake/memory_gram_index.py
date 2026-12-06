@@ -74,6 +74,8 @@ import sqlite3
 import sys
 import time
 
+from filelock import FileLock
+
 from vector_lake import db_store
 from vector_lake.db_store import get_connection, init_db, transaction
 
@@ -525,6 +527,13 @@ def rebuild_memory_gram_index(dry_run: bool = False, batch_docs: int = 2000) -> 
             f"{int(state['gram_count'] or 0)} gram(s) and "
             f"{pending_doc_count(conn)} pending change(s)."
         )
+
+    lock_path = db_store.get_meta_dir() / ".memory_gram_rebuild.lock"
+    with FileLock(str(lock_path), timeout=300):
+        return _rebuild_memory_gram_index_locked(conn, batch_docs=batch_docs)
+
+
+def _rebuild_memory_gram_index_locked(conn: sqlite3.Connection, *, batch_docs: int = 2000) -> str:
 
     scratch_tables = (
         "operational_memory_gram_stage",
@@ -1024,6 +1033,8 @@ def fused_term_frequencies_and_relevance(
     conn = get_connection()
     weights = _FIELD_WEIGHTS
     total = int(total_docs or gram_index_state().get("base_docs") or 0)
+    if docs is not None and not docs:
+        return ({t: 0 for t in terms if t}, {})
 
     # Separate short terms (len <= 2) and composite long terms (len > 2)
     short_terms = [t for t in terms if t and len(t) <= 2]
@@ -1042,7 +1053,7 @@ def fused_term_frequencies_and_relevance(
                 frequencies[t] = 0
         if term_blobs:
             df_rust, rel_rust = vector_lake_core.fast_fused_frequencies_and_relevance(
-                term_blobs, total, skip_docs or None, docs or None, list(weights)
+                term_blobs, total, skip_docs if skip_docs is not None else None, docs, list(weights)
             )
             frequencies.update(df_rust)
             accumulator.update(rel_rust)

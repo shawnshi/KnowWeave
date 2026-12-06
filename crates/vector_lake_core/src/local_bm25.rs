@@ -1,5 +1,16 @@
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::cmp::Ordering;
 use std::collections::HashMap;
+
+fn cmp_desc_nan_last(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => b.total_cmp(&a),
+    }
+}
 
 /// 纯内存极速 Okapi BM25 局部候选池重排引擎
 /// 接收 query 分词与候选文档分词列表，直接输出混合重排后的 (原下标, 混合得分)
@@ -12,20 +23,35 @@ pub fn fast_bm25_rerank(
     weight: Option<f64>,
     k1: Option<f64>,
     b: Option<f64>,
-) -> Vec<(usize, f64)> {
+) -> PyResult<Vec<(usize, f64)>> {
     let n = doc_tokens.len();
-    if n == 0 {
-        return Vec::new();
-    }
     if n != upstream_scores.len() {
-        return (0..n)
-            .map(|i| (i, upstream_scores.get(i).copied().unwrap_or(0.0)))
-            .collect();
+        return Err(PyValueError::new_err(
+            "doc_tokens and upstream_scores must have equal length",
+        ));
+    }
+    if n == 0 {
+        return Ok(Vec::new());
     }
 
-    let blend_weight = weight.unwrap_or(0.4).clamp(0.0, 1.0);
-    let bm25_k1 = k1.unwrap_or(1.5);
-    let bm25_b = b.unwrap_or(0.75);
+    let raw_weight = weight.unwrap_or(0.4);
+    let blend_weight = if raw_weight.is_finite() {
+        raw_weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let raw_k1 = k1.unwrap_or(1.5);
+    let bm25_k1 = if raw_k1.is_finite() && raw_k1 >= 0.0 {
+        raw_k1
+    } else {
+        1.5
+    };
+    let raw_b = b.unwrap_or(0.75);
+    let bm25_b = if raw_b.is_finite() {
+        raw_b.clamp(0.0, 1.0)
+    } else {
+        0.75
+    };
 
     // 1. 统计文档长度与 avgdl
     let mut doc_lens = Vec::with_capacity(n);
@@ -77,26 +103,46 @@ pub fn fast_bm25_rerank(
         }
     }
 
-    // 4. Min-max 归一化
+    // 4. Min-max 归一化 (防 NaN/Inf/溢出)
     let normalise = |vals: &[f64]| -> Vec<f64> {
         if vals.is_empty() {
             return Vec::new();
         }
         let mut min_val = f64::INFINITY;
         let mut max_val = f64::NEG_INFINITY;
+        let mut any_finite = false;
         for &v in vals {
-            if v < min_val {
-                min_val = v;
-            }
-            if v > max_val {
-                max_val = v;
+            if v.is_finite() {
+                any_finite = true;
+                if v < min_val {
+                    min_val = v;
+                }
+                if v > max_val {
+                    max_val = v;
+                }
             }
         }
-        if max_val - min_val <= 1e-12 {
+        if !any_finite {
+            return vec![0.0; vals.len()];
+        }
+        let span = max_val - min_val;
+        if span <= 1e-12 {
             vec![0.0; vals.len()]
-        } else {
+        } else if span.is_finite() {
             vals.iter()
-                .map(|&v| (v - min_val) / (max_val - min_val))
+                .map(|&v| if v.is_finite() { (v - min_val) / span } else { 0.0 })
+                .collect()
+        } else {
+            let half_min = min_val * 0.5;
+            let half_span = max_val * 0.5 - half_min;
+            vals.iter()
+                .map(|&v| {
+                    if v.is_finite() {
+                        (v * 0.5 - half_min) / half_span
+                    } else {
+                        0.0
+                    }
+                })
                 .collect()
         }
     };
@@ -114,11 +160,7 @@ pub fn fast_bm25_rerank(
         .collect();
 
     // 6. 稳定排序：得分降序，平局保持原下标升序
-    blended.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    blended.sort_by(|a, b| cmp_desc_nan_last(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
 
-    blended
+    Ok(blended)
 }

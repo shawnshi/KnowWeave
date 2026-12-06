@@ -141,10 +141,11 @@ class WikiIndexHandler(FileSystemEventHandler):
         if not filename.endswith(".md") or filename in ("index.md", "log.md", "overview.md"):
             return
 
+        exists = os.path.exists(filepath)
         try:
             from vector_lake import db_store
 
-            if os.path.exists(filepath):
+            if exists:
                 payload_text = Path(filepath).read_text(encoding="utf-8")
                 if db_store.is_managed_projection_state(filename, "update", payload_text):
                     return
@@ -153,14 +154,22 @@ class WikiIndexHandler(FileSystemEventHandler):
         except Exception as exc:
             log.warning("Could not classify projection event for %s: %s", filename, exc)
 
-        now = time.time()
+        now = time.monotonic()
         with self.lock:
             if len(self.last_triggered) > 1000:
-                self.last_triggered = {k: v for k, v in self.last_triggered.items() if (now - v) <= DEBOUNCE_SECONDS * 2}
-            
-            if filepath in self.last_triggered and (now - self.last_triggered[filepath]) < DEBOUNCE_SECONDS:
-                return
-            self.last_triggered[filepath] = now
+                self.last_triggered = {
+                    k: v
+                    for k, v in self.last_triggered.items()
+                    if (now - (v[0] if isinstance(v, tuple) else v)) <= DEBOUNCE_SECONDS * 2
+                }
+
+            prev = self.last_triggered.get(filepath)
+            if prev is not None:
+                prev_ts, prev_exists = prev if isinstance(prev, tuple) else (prev, exists)
+                # Never coalesce away a presence transition (create/delete/recreate).
+                if prev_exists == exists and (now - prev_ts) < DEBOUNCE_SECONDS:
+                    return
+            self.last_triggered[filepath] = (now, exists)
 
         index_queue.put(filename)
 
@@ -217,10 +226,10 @@ class RawWatchdogHandler(FileSystemEventHandler):
         self._closing = False
         self._drain_on_close = False
 
-    def handle_event(self, event):
+    def handle_event(self, event, *, target_path: str | None = None):
         if event.is_directory:
             return
-        filepath = event.src_path
+        filepath = target_path or event.src_path
 
         # One owner for the privacy rule (see wiki_utils.is_private_raw_source): this
         # handler and the batch scan it calls must agree, or the scan re-enqueues what
@@ -233,7 +242,7 @@ class RawWatchdogHandler(FileSystemEventHandler):
         if filename.startswith('.') or filename.endswith('.tmp'):
             return
 
-        now = time.time()
+        now = time.monotonic()
         with self.lock:
             if self._closing:
                 return
@@ -289,8 +298,14 @@ class RawWatchdogHandler(FileSystemEventHandler):
     def on_modified(self, event):
         self.handle_event(event)
 
+    def on_deleted(self, event):
+        self.handle_event(event)
+
     def on_moved(self, event):
         self.handle_event(event)
+        dest_path = getattr(event, "dest_path", None)
+        if dest_path and dest_path != getattr(event, "src_path", None):
+            self.handle_event(event, target_path=dest_path)
 
     def shutdown(self, wait: bool = False):
         """Cleanly shut down the background worker pool on daemon exit."""
@@ -381,9 +396,21 @@ def process_mutation_outbox_batch(limit: int = 50, max_attempts: int = 3, backof
                             except db_store.MutationClaimLost as exc:
                                 lost(row, exc)
         except Exception as exc:
+            # Isolate individual rows if batch lock setup failed (e.g., colliding aliases or invalid filename)
             for row in ready:
-                if row["id"] not in settled:
-                    failed(row, exc)
+                if row["id"] in settled:
+                    continue
+                try:
+                    with projection_locks([row["filename"]]):
+                        require_projection_intent(row["id"], row["filename"], row["mutation_type"], row["payload_text"], claim=row, validation_mode=str(row.get("validation_mode") or "full"))
+                        update_index_items([row["filename"]])
+                        db_store.complete_mutation_outbox(row["id"], claim=row)
+                        stats["completed"] += 1
+                        settled.add(row["id"])
+                except db_store.MutationClaimLost as claim_exc:
+                    lost(row, claim_exc)
+                except Exception as row_exc:
+                    failed(row, row_exc)
     return stats
 
 def canonicalise_manual_edits(filenames) -> tuple[int, list[tuple[str, str]]]:
@@ -492,7 +519,7 @@ def heal_timeline_projection(force: bool = False) -> dict:
     cheap once per interval but not free on every cycle.
     """
     global _last_timeline_heal
-    from vector_lake.tool_timeline import repair_timeline_projection, timeline_projection_parity
+    from vector_lake.tool_timeline import repair_timeline_projection, timeline_projection_health
 
     now = time.monotonic()
     if not force and (now - _last_timeline_heal) < PROJECTION_HEAL_INTERVAL_SECONDS:
@@ -500,11 +527,17 @@ def heal_timeline_projection(force: bool = False) -> dict:
     # Stamped for a forced heal too: a manual repair must not immediately re-run the proof.
     _last_timeline_heal = now
 
-    parity = timeline_projection_parity()
-    if not parity["missing"] and not parity["extra"]:
+    health = timeline_projection_health()
+    parity = {
+        "canonical": health["canonical"],
+        "projection": health["projection"],
+        "missing": health["missing"],
+        "extra": health["extra"],
+    }
+    if not parity["missing"] and not parity["extra"] and not health.get("payload_mismatches"):
         return {"healed": False, "reason": "parity", "parity": parity}
     report = repair_timeline_projection(dry_run=False)
-    log.warning("timeline_events drift repaired: %s (parity before: %s)", report, parity)
+    log.warning("timeline_events drift repaired: %s (parity before: %s)", report, health)
     write_status(
         "idle",
         0,
@@ -560,6 +593,7 @@ def index_worker_loop():
     backoff_base = 2
     idle_streak = 0
     last_idle_status_write = 0.0
+    last_manual_edit_error = ""
 
     while True:
         try:
@@ -634,17 +668,18 @@ def index_worker_loop():
                     component="outbox",
                 )
                 handled, failures = canonicalise_manual_edits(sorted(pending_legacy))
+                last_manual_edit_error = "; ".join(f"{name}: {reason}" for name, reason in failures[:3])
                 write_status(
                     "idle",
                     handled,
                     index_queue.qsize(),
                     f"Manual edit batch: {handled}/{len(pending_legacy)} canonicalised",
-                    "; ".join(f"{name}: {reason}" for name, reason in failures[:3]),
+                    last_manual_edit_error,
                     component="outbox",
                 )
             elif not stats["claimed"]:
                 idle_streak += 1
-                now_t = time.time()
+                now_t = time.monotonic()
                 # Write status when entering idle or on periodic 30s heartbeat, rather than every 1s
                 if idle_streak == 1 or (now_t - last_idle_status_write) >= 30.0:
                     write_status(
@@ -652,7 +687,7 @@ def index_worker_loop():
                         0,
                         index_queue.qsize(),
                         "Outbox idle",
-                        "",
+                        last_manual_edit_error,
                         component="outbox",
                     )
                     last_idle_status_write = now_t
@@ -785,7 +820,7 @@ def scheduled_lint_loop():
             now = time.localtime()
             due = scheduled_lint_occurrence(now)
 
-            if due != last_occurrence:
+            if due > last_occurrence:
                 write_status("processing", 0, index_queue.qsize(), "Running Scheduled Auto-Lint", "", component="scheduler")
                 log.info(f"Triggering Scheduled Autonomous Auto-Lint for occurrence {due}...")
 
@@ -856,6 +891,12 @@ def scheduled_lint_loop():
                     conn = get_connection()
                     checkpoint_wal(conn)
                     log.info("SQLite WAL checkpoint (TRUNCATE) completed successfully.")
+                except RuntimeError as e:
+                    if "busy=1" in str(e):
+                        log.warning(f"SQLite WAL checkpoint deferred (reader busy): {e}")
+                    else:
+                        failures.append(f"WAL checkpoint: {type(e).__name__}: {e}")
+                        log.error(f"Failed to truncate WAL: {e}")
                 except Exception as e:
                     failures.append(f"WAL checkpoint: {type(e).__name__}: {e}")
                     log.error(f"Failed to truncate WAL: {e}")
@@ -1028,10 +1069,9 @@ def _start_watchdog_locked():
     write_status("idle", 0, index_queue.qsize(), "Watchdog started", "", component="watchdog")
     last_heartbeat = 0.0
     try:
-        last_heartbeat = 0
         while True:
-            now = time.time()
-            if now - last_heartbeat >= 30:
+            now = time.monotonic()
+            if last_heartbeat == 0.0 or now - last_heartbeat >= 30:
                 # Liveness of every loop, then the heartbeat itself.  This is what makes a
                 # dead thread observable: the aggregate timestamp stays fresh either way, so
                 # the *threads* component is the only place the death can show up.

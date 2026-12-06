@@ -121,9 +121,37 @@ def gc_vector_lake(days: int = 30, dry_run: bool = True, force: bool = False, *,
         for key in orphans:
             shutil.copy2(wiki_dir / f"{key}.md", backup_dir / f"{key}.md")
 
+    orphan_set = set(orphans)
+    mutations = [{"filename": f"{key}.md", "is_delete": True, "expected_version": versions[key]} for key in orphans]
+    from vector_lake import governance_store, wiki_utils
+
+    peer_candidates = []
+    if wiki_dir.is_dir():
+        for path in sorted(wiki_dir.glob("*.md")):
+            peer_key = path.stem
+            if peer_key in orphan_set:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            _, body = wiki_utils.split_frontmatter(text)
+            if not body or "[[" not in body:
+                continue
+            cleaned_text = _strip_deleted_wikilinks(text, orphan_set)
+            if cleaned_text != text:
+                peer_candidates.append((path.name, peer_key, cleaned_text))
+    if peer_candidates:
+        peer_versions = governance_store.canonical_page_versions({item[1] for item in peer_candidates})
+        for filename, peer_key, cleaned_text in peer_candidates:
+            mutations.append({
+                "filename": filename,
+                "content": cleaned_text,
+                "expected_version": peer_versions.get(peer_key, ""),
+            })
     try:
         _, receipt = execute_mutation_batch(
-            [{"filename": f"{key}.md", "is_delete": True, "expected_version": versions[key]} for key in orphans],
+            mutations,
             canonical_precondition=precondition,
         )
     except (ValueError, OSError) as exc:
@@ -158,8 +186,22 @@ def _topological_degrees(nodes: dict, identity: dict, claims: dict) -> dict:
             resolved = resolve_link_target(target, link_map, unique_cores)
             if resolved:
                 _connect(key, resolved)
+        for edge in node.get("tension_edges") or []:
+            if isinstance(edge, dict) and edge.get("target"):
+                target = str(edge.get("target")).split("|", 1)[0].split("#", 1)[0].removesuffix(".md").strip()
+                resolved = resolve_link_target(target, link_map, unique_cores)
+                if resolved:
+                    _connect(key, resolved)
+        for rel in node.get("relations") or []:
+            raw_target = rel.get("target") if isinstance(rel, dict) else rel
+            if raw_target:
+                target = str(raw_target).split("|", 1)[0].split("#", 1)[0].removesuffix(".md").strip()
+                resolved = resolve_link_target(target, link_map, unique_cores)
+                if resolved:
+                    _connect(key, resolved)
         for source in node.get("sources") or []:
             source_to_pages.setdefault(str(source), []).append(key)
+
     for pages in source_to_pages.values():
         for index, left in enumerate(pages):
             for right in pages[index + 1:]:
@@ -175,6 +217,64 @@ def _topological_degrees(nodes: dict, identity: dict, claims: dict) -> dict:
             _connect(page, peer)
 
     return {key: len(neighbours) for key, neighbours in adjacency.items()}
+
+
+def _strip_deleted_wikilinks(content: str, deleted_keys: set[str]) -> str:
+    """Replace wikilinks in Markdown body targeting deleted orphan pages outside frontmatter/code."""
+    import re
+    from vector_lake.wiki_utils import normalize_entity_name
+
+    prefix = ""
+    body = content
+    raw_lines = content.splitlines(keepends=True)
+    if raw_lines and raw_lines[0].rstrip("\r\n") == "---":
+        for idx in range(1, len(raw_lines)):
+            if raw_lines[idx].rstrip("\r\n") == "---":
+                fm_end = sum(len(line) for line in raw_lines[: idx + 1])
+                prefix = content[:fm_end]
+                body = content[fm_end:]
+                break
+    if "[[" not in body:
+        return content
+
+    deleted_norms = {normalize_entity_name(key) for key in deleted_keys} | set(deleted_keys)
+    lines = body.splitlines(keepends=True)
+    in_fence = False
+    fence_char = ""
+    out_lines = []
+    wikilink_re = re.compile(r"\[\[([^\[\]\n]+)\]\]")
+
+    def _replace_segment(seg: str) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            inner = match.group(1)
+            target_part, sep, label_part = inner.partition("|")
+            raw_target = target_part.split("#", 1)[0].removesuffix(".md").strip()
+            if raw_target in deleted_keys or normalize_entity_name(raw_target) in deleted_norms:
+                return label_part.strip() if sep and label_part.strip() else target_part.split("#", 1)[0].strip()
+            return match.group(0)
+        return wikilink_re.sub(_repl, seg)
+
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            ch = stripped[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+            elif ch == fence_char:
+                in_fence = False
+                fence_char = ""
+            out_lines.append(line)
+            continue
+        if in_fence or "[[" not in line:
+            out_lines.append(line)
+            continue
+        # Preserve inline code spans
+        parts = re.split(r"(`+[^`]*`+)", line)
+        for i in range(0, len(parts), 2):
+            parts[i] = _replace_segment(parts[i])
+        out_lines.append("".join(parts))
+    return prefix + "".join(out_lines)
 
 
 def _utc_stamp() -> str:

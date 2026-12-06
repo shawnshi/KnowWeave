@@ -14,6 +14,8 @@ from fastmcp.skills import Skill
 from fastmcp.skills.provider import SkillCatalog, SkillCatalogProvider
 from fastmcp.utilities.logging import get_logger
 
+from vector_lake.path_safety import is_link_or_junction
+
 logger = get_logger(__name__)
 
 SEP_2640_EXTENSION_ID = "io.modelcontextprotocol/skills"
@@ -91,10 +93,16 @@ def resolve_skills_dir(skills_dir: str | Path | None = None) -> Path:
         candidate = Path(raw_str)
 
     expanded = candidate.expanduser()
-    if expanded.is_symlink():
-        parent_resolved = expanded.parent.resolve()
-        if not expanded.resolve().is_relative_to(parent_resolved):
-            raise ValueError(f"Skills directory symlink escapes parent: {expanded}")
+    cur = expanded
+    while True:
+        if is_link_or_junction(cur):
+            parent_resolved = cur.parent.resolve()
+            if not cur.resolve().is_relative_to(parent_resolved):
+                raise ValueError(f"Skills directory symlink or junction escapes parent: {expanded}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
     resolved = expanded.resolve()
     if resolved == resolved.parent:
         raise ValueError(f"Skills directory cannot be a filesystem anchor: {resolved}")
@@ -141,13 +149,16 @@ def discover_skills(
     for entry in sorted(root.iterdir(), key=lambda p: p.name):
         if entry.name.startswith("."):
             continue
-        if entry.is_symlink():
-            raise ValueError(f"Skill directory must not be a symlink: {entry.name}")
+        if is_link_or_junction(entry):
+            raise ValueError(f"Skill directory must not be a symlink or junction: {entry.name}")
         if not entry.is_dir():
             continue
         skill_md = entry / "SKILL.md"
-        if skill_md.is_symlink() or not skill_md.is_file():
+        if is_link_or_junction(skill_md) or not skill_md.is_file():
             raise ValueError(f"Skill directory missing regular SKILL.md: {entry.name}")
+        for child in entry.rglob("*"):
+            if is_link_or_junction(child):
+                raise ValueError(f"Skill directory contains symlink or junction: {child.relative_to(entry)}")
         skill = Skill.from_directory(entry)
         if active_scope == "mcp" and skill.name in CLI_DEPENDENT_SKILLS:
             excluded_names.append(skill.name)
@@ -185,12 +196,15 @@ class _ScopedReloadSkillCatalogProvider(SkillCatalogProvider):
         super().__init__(self._last_good)
 
     async def load_skills(self) -> SkillCatalog:
+        global _LOADED_SNAPSHOT
         try:
-            skills, _ = await anyio.to_thread.run_sync(
+            skills, snapshot = await anyio.to_thread.run_sync(
                 lambda: discover_skills(scope=self._scope, skills_dir=self._skills_dir)
             )
+            snapshot["reload"] = True
             self._last_good = skills
-        except ValueError as exc:
+            _LOADED_SNAPSHOT = dict(snapshot)
+        except (ValueError, OSError) as exc:
             logger.error("Keeping last valid KnowWeave skills catalog; %s", exc)
         return self._last_good
 
@@ -252,10 +266,14 @@ def audit_skills_directory(skills_dir: str | Path | None = None) -> dict[str, An
     for entry in sorted(root.iterdir(), key=lambda p: p.name):
         if entry.name.startswith("."):
             continue
-        if entry.is_symlink():
-            errors.append(f"{entry.name}: symlinked skill directory")
+        if is_link_or_junction(entry):
+            errors.append(f"{entry.name}: symlinked or junctioned skill directory")
             continue
         if not entry.is_dir():
+            continue
+        skill_md = entry / "SKILL.md"
+        if is_link_or_junction(skill_md):
+            errors.append(f"{entry.name}: symlinked or junctioned SKILL.md")
             continue
         try:
             skill = Skill.from_directory(entry)

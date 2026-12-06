@@ -694,6 +694,21 @@ def _get_fts_search_results(query: str, limit: int = 50) -> list[dict]:
         state = runtime.current()
         scope = state.fts_scope if state is not None else None
 
+        from vector_lake import page_ram_engine
+        ram_rows = page_ram_engine.search_pages(
+            conn,
+            recall_terms,
+            limit=limit,
+            scope=scope,
+            rescue_term_probes=RESCUE_TERM_PROBES,
+            rescue_match_budget=RESCUE_MATCH_BUDGET,
+        )
+        if ram_rows is not None:
+            _LAST_FTS_ERROR.msg = None
+            _LAST_FTS_ERROR.backend = "fts5"
+            _LAST_FTS_ERROR.backends.add("fts5")
+            return ram_rows
+
         def _run(match_expression: str) -> list[dict]:
             clauses, params = ['wiki_search_index MATCH ?'], [match_expression]
             join = ''
@@ -891,10 +906,11 @@ def _format_memory_result(memory: dict, as_xml: bool = False, index: int = 0) ->
     metadata = _display_memory_metadata(memory)
     if as_xml:
         attrs = (
-            f"ID='Memory_{index}' Type='{memory_type}' State='{state}' "
-            f"Score='{score}' Source='{source}'"
+            f"ID='Memory_{index}' Type='{escape(str(memory_type), quote=True)}' "
+            f"State='{escape(str(state), quote=True)}' "
+            f"Score='{escape(str(score), quote=True)}' Source='{escape(str(source), quote=True)}'"
         )
-        return f"<Memory_Item {attrs}>{text}{escape(metadata)}</Memory_Item>\n"
+        return f"<Memory_Item {attrs}>{escape(str(text), quote=False)}{escape(metadata)}</Memory_Item>\n"
     return (
         f"- **{memory_type}:{memory.get('memory_key', memory.get('memory_id'))}** "
         f"(score: {score:.2f}, state: {state})\n"
@@ -1284,7 +1300,7 @@ def _rerank_candidates_locally(query: str, candidates: list[tuple[float, dict]])
     # Pre-tokenize with the project tokenizer and hand the core whitespace-split tokens; the Rust
     # side scores them and blends the upstream signal, so no second engine and no Python-side
     # re-normalisation is involved.
-    query_tokens = [token.lower() for token in _tokenizer.cut(query)]
+    query_tokens = [token.lower() for token in _tokenizer.cut(query) if token.strip()]
     if not query_tokens:
         return candidates
     backend = _tokenizer.backend_name()
@@ -1915,7 +1931,8 @@ def _search_scored_pages(
             if scoped_walk and scoped_adjacency is not None:
                 adj = scoped_adjacency(domain=domain or "", cluster=cluster or "")
             else:
-                adj = catalog.adjacency()
+                adj_ro = getattr(catalog, "adjacency_readonly", None)
+                adj = adj_ro() if (not scoped_walk and adj_ro is not None) else catalog.adjacency()
                 if scoped_walk:
                     # Injectable/legacy catalogs still need an induced graph,
                     # not a result-only filter after hidden bridge propagation.
@@ -1954,25 +1971,26 @@ def _search_scored_pages(
                     log.warning("Native PPR panicked (%s); falling back to pure-Python PPR.", type(exc).__name__)
             if not used_native_ppr:
                 alpha = 0.85
+                sorted_seeds = sorted(seed_keys)
                 restart_mass = (1 - alpha) / len(top_keys)
-                ppr_scores = {k: 1.0 / len(top_keys) for k in seed_keys}
+                ppr_scores = {k: 1.0 / len(top_keys) for k in sorted_seeds}
 
                 for _ in range(2):
                     next_scores = {k: restart_mass if k in seed_keys else 0.0 for k in adj}
-                    for node, current_score in ppr_scores.items():
+                    for node, current_score in sorted(ppr_scores.items()):
                         neighbors = adj.get(node, [])
                         if neighbors:
-                            total_weight = sum(w for _, w in neighbors)
+                            total_weight = sum(w for _, w in neighbors if w > 0 and w == w)
                             if total_weight <= 0:
                                 continue
                             for neighbor, w in neighbors:
-                                next_scores[neighbor] = next_scores.get(neighbor, 0.0) + alpha * current_score * (w / total_weight)
+                                if w > 0 and w == w:
+                                    next_scores[neighbor] = next_scores.get(neighbor, 0.0) + alpha * current_score * (w / total_weight)
                     ppr_scores = next_scores
 
                 sorted_expansions = sorted(
                     [(k, v) for k, v in ppr_scores.items() if k not in existing_keys and v > 0.0],
-                    key=lambda x: x[1],
-                    reverse=True
+                    key=lambda x: (-x[1], x[0]),
                 )
             else:
                 # VL-S02: graph-wide zero entries are not reachable candidates. In RRF a zero
@@ -2120,6 +2138,10 @@ def _search_scored_pages(
 
 def _relevant_excerpt(content: str, query: str, limit: int = 2500) -> tuple[str, str]:
     """Select a query-bearing section/window and return a stable page-line locator."""
+    if HAVE_CORE and hasattr(vector_lake_core, "fast_evidence_excerpt"):
+        fast = vector_lake_core.fast_evidence_excerpt(content, query, limit)
+        if fast is not None:
+            return fast
     frontmatter = re.match(r"\A---\s*\n.*?\n---\s*\n", content, re.DOTALL)
     offset = frontmatter.end() if frontmatter else 0
     body = content[offset:]
@@ -2152,7 +2174,7 @@ def _relevant_excerpt(content: str, query: str, limit: int = 2500) -> tuple[str,
             if score > best[0]:
                 best = (score, position, min(end, position + limit), heading)
     _, start, end, heading = best
-    line = len(re.findall(r'\r\n|\r|\n', content[:offset + start])) + 1
+    line = len(re.findall(r'\r\n|\r|\n|\x0b|\x0c|\x1c|\x1d|\x1e|\x85|\u2028|\u2029', content[:offset + start])) + 1
     return body[start:end].strip(), f"L{line}" + (f" ({heading[:1024]})" if heading else "")
 
 
@@ -2194,7 +2216,7 @@ def _evidence_for_node(content: str, query: str, node: dict):
     floor = 0
     if lines and lines[0].lstrip('\ufeff').strip() == '---':
         floor = next((i + 1 for i in range(1, len(lines)) if lines[i].strip() == '---'), len(lines))
-    breaks = [m.end() for m in re.finditer(r'\r\n|\r|\n', content)]
+    breaks = [m.end() for m in re.finditer(r'\r\n|\r|\n|\x0b|\x0c|\x1c|\x1d|\x1e|\x85|\u2028|\u2029', content)]
     windows, locations, seen = [], [], set()
     used = 0
     invalid_span = False
@@ -2341,6 +2363,10 @@ def search_vector_lake(query: str, top_k: int = 5, as_xml: bool = False, domain:
     return result
 
 
+_CACHED_BMP_FN = None
+_CACHED_BMP_ACCEPTS_VIEWS = False
+
+
 @runtime.request_entry
 def assemble_context(
     query: str, max_chars: int = DEFAULT_MAX_CHARS, *, domain: str | None = None,
@@ -2374,12 +2400,18 @@ def assemble_context(
     burst_budget = int(max_chars * BUDGET_SHARES["memory_burst"])
     scope = {"domain": domain, "cluster": cluster} if domain or cluster else {}
     memory_notes = []
+    global _CACHED_BMP_FN, _CACHED_BMP_ACCEPTS_VIEWS
     try:
         runtime.checkpoint()
-        build_params = inspect.signature(build_memory_packet).parameters
-        accepts_views = "_views" in build_params or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in build_params.values()
-        )
+        if _CACHED_BMP_FN is build_memory_packet:
+            accepts_views = _CACHED_BMP_ACCEPTS_VIEWS
+        else:
+            build_params = inspect.signature(build_memory_packet).parameters
+            accepts_views = "_views" in build_params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in build_params.values()
+            )
+            _CACHED_BMP_FN = build_memory_packet
+            _CACHED_BMP_ACCEPTS_VIEWS = accepts_views
         if accepts_views:
             request_views = governance_store.search_memory_packet_views(
                 query, domain=domain, cluster=cluster, _display_groups=True)
@@ -2429,7 +2461,7 @@ def assemble_context(
     if os.path.exists(str(get_index_path())):
         try:
             if catalog is None:
-                index_summary = "[Index read failed]"
+                index_summary = "[Index read failed]"[:index_budget]
             else:
                 if scope:
                     index_summary = "\n".join(
@@ -2444,7 +2476,7 @@ def assemble_context(
                 # handed it, and appending it a second time made every degraded answer report the
                 # same fallback twice.
         except Exception as exc:
-            index_summary = "[Index read failed]"
+            index_summary = "[Index read failed]"[:index_budget]
             log.error("Index summary unavailable: %s", runtime.safe_error(exc))
 
     # Wiki dynamically eats what memory, the index summary and the purpose left.

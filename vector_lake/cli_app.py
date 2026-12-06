@@ -13,7 +13,7 @@ from vector_lake import host_env
 
 
 def _configure_stdout():
-    if getattr(sys.stdout, "encoding", None) != "utf-8" and hasattr(sys.stdout, "buffer"):
+    if str(getattr(sys.stdout, "encoding", "") or "").lower().replace("_", "-") != "utf-8" and hasattr(sys.stdout, "buffer"):
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 

@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -119,13 +120,15 @@ def clamp_to_token_budget(text: str, max_tokens: int) -> tuple[str, int]:
     The character cap alone was unsafe for Chinese, where one character is
     roughly one token.
     """
+    max_tokens = max(1, int(max_tokens))
     tokens = estimate_embedding_tokens(text)
     if tokens <= max_tokens:
         return text, tokens
     ratio = len(text) / max(1, tokens)
-    truncated = text[: max(200, int(max_tokens * ratio))]
-    while estimate_embedding_tokens(truncated) > max_tokens and len(truncated) > 200:
-        truncated = truncated[: int(len(truncated) * 0.9)]
+    truncated = text[: max(1, int(max_tokens * ratio))]
+    while estimate_embedding_tokens(truncated) > max_tokens and len(truncated) > 1:
+        next_len = int(len(truncated) * 0.9)
+        truncated = truncated[: next_len if next_len < len(truncated) else len(truncated) - 1]
     return truncated, estimate_embedding_tokens(truncated)
 
 
@@ -269,24 +272,42 @@ def _candidate_items(
     existing = existing_embedding_ids() if not include_existing else set()
     must_refresh = set(extra_keys or ())
     pending = [key for key in sorted(nodes) if key not in existing or key in must_refresh]
-    if limit is not None:
-        pending = pending[: max(1, int(limit))]
-    if body_loader is not None and bodies is None:
-        bodies = body_loader(pending)
-    bodies = bodies or {}
+    target_limit = max(1, int(limit)) if limit is not None else None
     items: list[dict[str, Any]] = []
+    if body_loader is not None and bodies is None:
+        chunk_size = target_limit if target_limit is not None else len(pending) or 1
+        for start in range(0, len(pending), chunk_size):
+            batch_keys = pending[start : start + chunk_size]
+            loaded_bodies = body_loader(batch_keys) or {}
+            for node_key in batch_keys:
+                node = nodes[node_key]
+                body = loaded_bodies.get(node_key)
+                digest = embedding_input_digest(node, body, config)
+                text = embedding_text_for_node(
+                    node, max_chars=config.max_chars_per_item, body_text=body
+                )
+                text, tokens = clamp_to_token_budget(text, config.max_tokens_per_item)
+                if not text:
+                    continue
+                items.append({"node_key": node_key, "text": text, "tokens": tokens, "content_digest": digest})
+                if target_limit is not None and len(items) >= target_limit:
+                    return items
+        return items
+
+    bodies = bodies or {}
     for node_key in pending:
         node = nodes[node_key]
-        digest = embedding_input_digest(node, bodies.get(node_key), config)
+        body = bodies.get(node_key)
+        digest = embedding_input_digest(node, body, config)
         text = embedding_text_for_node(
-            node, max_chars=config.max_chars_per_item, body_text=bodies.get(node_key)
+            node, max_chars=config.max_chars_per_item, body_text=body
         )
         text, tokens = clamp_to_token_budget(text, config.max_tokens_per_item)
         if not text:
             continue
         items.append({"node_key": node_key, "text": text, "tokens": tokens, "content_digest": digest})
-    if limit is not None:
-        items = items[: max(1, int(limit))]
+        if target_limit is not None and len(items) >= target_limit:
+            break
     return items
 
 
@@ -340,14 +361,15 @@ class MinuteRateLimiter:
             raise ValueError(
                 f"Embedding request tokens {request_tokens} exceed effective TPM {self.config.effective_tpm}"
             )
-        db_store.init_db()
+        if durable or not db_store.get_db_path().exists():
+            db_store.init_db()
         while True:
-            now = time.time()
-            cutoff = now - 60.0
             wait_seconds = 0.0
             conn = db_store.get_connection()
             if durable:
                 with db_store.transaction():
+                    now = time.time()
+                    cutoff = now - 60.0
                     conn.execute(
                         "DELETE FROM embedding_rate_reservations WHERE reserved_at <= ?",
                         (cutoff,),
@@ -369,14 +391,25 @@ class MinuteRateLimiter:
                         )
                         return
                     oldest = float(row["oldest"] or now)
-                    wait_seconds = max(0.01, oldest + 60.0 - now + 0.05)
+                    wait_seconds = min(60.05, max(0.05, oldest + 60.0 - now + 0.05))
             else:
-                row = conn.execute(
-                    "SELECT COUNT(*) AS requests, COALESCE(SUM(token_count), 0) AS tokens, "
-                    "MIN(reserved_at) AS oldest FROM embedding_rate_reservations "
-                    "WHERE reserved_at > ?",
-                    (cutoff,),
-                ).fetchone()
+                now = time.time()
+                cutoff = now - 60.0
+                try:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS requests, COALESCE(SUM(token_count), 0) AS tokens, "
+                        "MIN(reserved_at) AS oldest FROM embedding_rate_reservations "
+                        "WHERE reserved_at > ?",
+                        (cutoff,),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    db_store.init_db()
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS requests, COALESCE(SUM(token_count), 0) AS tokens, "
+                        "MIN(reserved_at) AS oldest FROM embedding_rate_reservations "
+                        "WHERE reserved_at > ?",
+                        (cutoff,),
+                    ).fetchone()
                 requests = int(row["requests"] or 0)
                 tokens = int(row["tokens"] or 0)
                 if (
@@ -385,7 +418,7 @@ class MinuteRateLimiter:
                 ):
                     return
                 oldest = float(row["oldest"] or now)
-                wait_seconds = max(0.01, oldest + 60.0 - now + 0.05)
+                wait_seconds = min(60.05, max(0.05, oldest + 60.0 - now + 0.05))
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if wait_seconds > remaining:
@@ -488,17 +521,8 @@ def _rest_embed_contents(contents: list[str], config, *, deadline: float | None 
         raise RuntimeError(f"HTTP {exc.code} from the embedding endpoint: {detail}") from exc
     payload_json = _json.loads(body.decode("utf-8"))
     embeddings = payload_json.get("embeddings") or []
-    values_list = [list(item.get("values") or []) for item in embeddings]
-    if len(values_list) != len(contents):
-        raise EmbeddingResponseError(
-            f"Embedding response count mismatch: expected {len(contents)}, got {len(values_list)}"
-        )
-    for index, values in enumerate(values_list):
-        if len(values) != config.dimension:
-            raise EmbeddingResponseError(
-                f"Embedding dimension mismatch at position {index}: "
-                f"expected {config.dimension}, got {len(values)}"
-            )
+    raw_vectors = [list(item.get("values") or []) for item in embeddings]
+    values_list = _validated_raw_values(raw_vectors, len(contents), config.dimension)
     _remaining_budget(deadline)
     return values_list
 
@@ -612,17 +636,8 @@ def _httpx_embed_contents(contents: list[str], config, *, deadline: float | None
     _remaining_budget(deadline)
     payload_json = _json.loads(body.decode("utf-8"))
     embeddings = payload_json.get("embeddings") or []
-    values_list = [list(item.get("values") or []) for item in embeddings]
-    if len(values_list) != len(contents):
-        raise EmbeddingResponseError(
-            f"Embedding response count mismatch: expected {len(contents)}, got {len(values_list)}"
-        )
-    for index, values in enumerate(values_list):
-        if len(values) != config.dimension:
-            raise EmbeddingResponseError(
-                f"Embedding dimension mismatch at position {index}: "
-                f"expected {config.dimension}, got {len(values)}"
-            )
+    raw_vectors = [list(item.get("values") or []) for item in embeddings]
+    values_list = _validated_raw_values(raw_vectors, len(contents), config.dimension)
     _remaining_budget(deadline)
     return values_list
 
@@ -869,15 +884,14 @@ def start_prewarm_thread() -> threading.Thread | None:
     return thread
 
 
-def _validated_response_values(response: Any, expected_count: int, dimension: int) -> list[list[float]]:
-    embeddings = list(getattr(response, "embeddings", []) or [])
-    if len(embeddings) != expected_count:
+def _validated_raw_values(raw_vectors: list[list[Any]], expected_count: int, dimension: int) -> list[list[float]]:
+    if len(raw_vectors) != expected_count:
         raise EmbeddingResponseError(
-            f"Embedding response count mismatch: expected {expected_count}, got {len(embeddings)}"
+            f"Embedding response count mismatch: expected {expected_count}, got {len(raw_vectors)}"
         )
     values_list: list[list[float]] = []
-    for position, embedding in enumerate(embeddings):
-        values = list(getattr(embedding, "values", None) or [])
+    for position, raw in enumerate(raw_vectors):
+        values = list(raw or [])
         if len(values) != dimension:
             raise EmbeddingResponseError(
                 f"Embedding dimension mismatch at position {position}: expected {dimension}, got {len(values)}"
@@ -892,6 +906,15 @@ def _validated_response_values(response: Any, expected_count: int, dimension: in
             raise EmbeddingResponseError(f'Embedding must be finite and non-zero at position {position}')
         values_list.append(values)
     return values_list
+
+
+def _validated_response_values(response: Any, expected_count: int, dimension: int) -> list[list[float]]:
+    embeddings = list(getattr(response, "embeddings", []) or [])
+    return _validated_raw_values(
+        [getattr(embedding, "values", None) or [] for embedding in embeddings],
+        expected_count,
+        dimension,
+    )
 
 
 def _request_embeddings(
@@ -948,7 +971,7 @@ def _request_embeddings(
                 values = _validated_response_values(response, len(contents), config.dimension)
             _remaining_budget(deadline)
             return values
-        except EmbeddingBudgetExceeded:
+        except (EmbeddingBudgetExceeded, ValueError):
             raise
         except Exception as exc:
             last_error = exc
@@ -993,8 +1016,14 @@ def embed_texts(
         return []
     deadline = _embedding_deadline(budget_seconds)
     config = load_embedding_rate_config()
-    normalized = [str(text)[:config.max_chars_per_item] for text in texts]
-    tokens = sum(estimate_embedding_tokens(text) for text in normalized)
+    normalized = []
+    tokens = 0
+    for text in texts:
+        clamped, item_tokens = clamp_to_token_budget(
+            str(text)[: config.max_chars_per_item], config.max_tokens_per_item
+        )
+        normalized.append(clamped)
+        tokens += item_tokens
     _remaining_budget(deadline)
     return _request_embeddings(
         None,
@@ -1030,99 +1059,156 @@ def embedding_backfill(
     outage, and cheaper than holding the loop.
     """
     config = load_embedding_rate_config()
-    coverage_before = embedding_coverage(index_data)
-    items = _candidate_items(
-        index_data,
-        include_existing=include_existing,
-        limit=limit,
-        config=config,
-        bodies=bodies,
-        body_loader=body_loader,
-        extra_keys=extra_keys,
-    )
-    batches = _batch_items(items, config)
-    estimated_tokens = sum(int(item["tokens"]) for item in items)
-    plan = {
-        "dry_run": dry_run,
-        "model": config.model,
-        "rpm": config.rpm,
-        "tpm": config.tpm,
-        "utilization": config.utilization,
-        "effective_rpm": config.effective_rpm,
-        "effective_tpm": config.effective_tpm,
-        "candidates": len(items),
-        "estimated_tokens": estimated_tokens,
-        "estimated_requests": len(batches),
-        "max_chars_per_item": config.max_chars_per_item,
-        "max_tokens_per_item": config.max_tokens_per_item,
-        "coverage_before": coverage_before,
-        "embedded": 0,
-        "failed_batches": 0,
-    }
-    if dry_run or not items:
-        return plan
-    if not os.environ.get("GEMINI_API_KEY"):
-        plan["skipped"] = "GEMINI_API_KEY not set"
-        return plan
+    if dry_run:
+        coverage_before = embedding_coverage(index_data)
+        items = _candidate_items(
+            index_data,
+            include_existing=include_existing,
+            limit=limit,
+            config=config,
+            bodies=bodies,
+            body_loader=body_loader,
+            extra_keys=extra_keys,
+        )
+        batches = _batch_items(items, config)
+        return {
+            "dry_run": True,
+            "model": config.model,
+            "rpm": config.rpm,
+            "tpm": config.tpm,
+            "utilization": config.utilization,
+            "effective_rpm": config.effective_rpm,
+            "effective_tpm": config.effective_tpm,
+            "candidates": len(items),
+            "estimated_tokens": sum(int(item["tokens"]) for item in items),
+            "estimated_requests": len(batches),
+            "max_chars_per_item": config.max_chars_per_item,
+            "max_tokens_per_item": config.max_tokens_per_item,
+            "coverage_before": coverage_before,
+            "embedded": 0,
+            "failed_batches": 0,
+        }
 
     lock = FileLock(str(get_meta_dir() / ".embedding-backfill.lock"))
     try:
         lock.acquire(timeout=0)
     except Timeout:
-        plan["skipped"] = "another embedding backfill is already running"
-        return plan
+        coverage_before = embedding_coverage(index_data)
+        return {
+            "dry_run": False,
+            "model": config.model,
+            "rpm": config.rpm,
+            "tpm": config.tpm,
+            "utilization": config.utilization,
+            "effective_rpm": config.effective_rpm,
+            "effective_tpm": config.effective_tpm,
+            "candidates": 0,
+            "estimated_tokens": 0,
+            "estimated_requests": 0,
+            "max_chars_per_item": config.max_chars_per_item,
+            "max_tokens_per_item": config.max_tokens_per_item,
+            "coverage_before": coverage_before,
+            "embedded": 0,
+            "failed_batches": 0,
+            "skipped": "another embedding backfill is already running",
+        }
 
-    run_id = uuid.uuid4().hex
-    plan["run_id"] = run_id
-    db_store.start_embedding_run(run_id, config.model, len(items))
-    last_error = ""
-    consecutive_failures = 0
     try:
-        limiter = MinuteRateLimiter(config)
-        for batch in batches:
-            contents = [item["text"] for item in batch]
-            batch_tokens = sum(int(item["tokens"]) for item in batch)
-            try:
-                values_list = _request_embeddings(
-                    None, contents, batch_tokens, config, limiter, budget_seconds=budget_seconds
-                )
-                for item, values in zip(batch, values_list, strict=True):
-                    db_store.upsert_embedding(
-                        item["node_key"], values, content_digest=item["content_digest"]
+        coverage_before = embedding_coverage(index_data)
+        items = _candidate_items(
+            index_data,
+            include_existing=include_existing,
+            limit=limit,
+            config=config,
+            bodies=bodies,
+            body_loader=body_loader,
+            extra_keys=extra_keys,
+        )
+        batches = _batch_items(items, config)
+        estimated_tokens = sum(int(item["tokens"]) for item in items)
+        plan = {
+            "dry_run": False,
+            "model": config.model,
+            "rpm": config.rpm,
+            "tpm": config.tpm,
+            "utilization": config.utilization,
+            "effective_rpm": config.effective_rpm,
+            "effective_tpm": config.effective_tpm,
+            "candidates": len(items),
+            "estimated_tokens": estimated_tokens,
+            "estimated_requests": len(batches),
+            "max_chars_per_item": config.max_chars_per_item,
+            "max_tokens_per_item": config.max_tokens_per_item,
+            "coverage_before": coverage_before,
+            "embedded": 0,
+            "failed_batches": 0,
+        }
+        if not items:
+            return plan
+        if not os.environ.get("GEMINI_API_KEY"):
+            plan["skipped"] = "GEMINI_API_KEY not set"
+            return plan
+
+        run_id = uuid.uuid4().hex
+        plan["run_id"] = run_id
+        db_store.start_embedding_run(run_id, config.model, len(items))
+        last_error = ""
+        consecutive_failures = 0
+        try:
+            limiter = MinuteRateLimiter(config)
+            for batch in batches:
+                contents = [item["text"] for item in batch]
+                batch_tokens = sum(int(item["tokens"]) for item in batch)
+                try:
+                    values_list = _request_embeddings(
+                        None, contents, batch_tokens, config, limiter, budget_seconds=budget_seconds
                     )
-                    plan["embedded"] += 1
-                consecutive_failures = 0
-            except Exception as exc:
-                last_error = str(exc)[:500]
-                plan["failed_batches"] += 1
-                plan["last_error"] = last_error
-                consecutive_failures += 1
-            db_store.update_embedding_run(
+                    for item, values in zip(batch, values_list, strict=True):
+                        db_store.upsert_embedding(
+                            item["node_key"], values, content_digest=item["content_digest"]
+                        )
+                        plan["embedded"] += 1
+                    consecutive_failures = 0
+                except Exception as exc:
+                    last_error = str(exc)[:500]
+                    plan["failed_batches"] += 1
+                    plan["last_error"] = last_error
+                    consecutive_failures += 1
+                db_store.update_embedding_run(
+                    run_id,
+                    plan["embedded"],
+                    plan["failed_batches"],
+                    last_error,
+                )
+                if consecutive_failures >= config.max_consecutive_failed_batches:
+                    plan["stopped"] = "consecutive batch failure guard reached"
+                    break
+            status = "completed" if not plan["failed_batches"] else ("partial" if plan["embedded"] else "failed")
+            db_store.finish_embedding_run(
                 run_id,
+                status,
                 plan["embedded"],
                 plan["failed_batches"],
                 last_error,
             )
-            if consecutive_failures >= config.max_consecutive_failed_batches:
-                plan["stopped"] = "consecutive batch failure guard reached"
-                break
-        status = "completed" if not plan["failed_batches"] else ("partial" if plan["embedded"] else "failed")
-        db_store.finish_embedding_run(
-            run_id,
-            status,
-            plan["embedded"],
-            plan["failed_batches"],
-            last_error,
-        )
-        if plan["embedded"]:
-            # Only when rows were written: that is the one moment the stored projection and this
-            # marker are guaranteed to describe the same model.
-            db_store.record_embedding_projection(config.model, config.dimension)
-        plan["coverage_after"] = embedding_coverage(index_data)
-        return plan
-    except Exception as exc:
-        last_error = str(exc)[:500]
-        db_store.finish_embedding_run(run_id, "failed", plan["embedded"], plan["failed_batches"], last_error)
-        raise
+            if plan["embedded"]:
+                recorded = db_store.embedding_projection_state()
+                homogeneous = (
+                    (include_existing and not plan["failed_batches"] and limit is None)
+                    or coverage_before.get("embedded", 0) == 0
+                    or not recorded
+                    or (
+                        recorded.get("model") == config.model
+                        and int(recorded.get("dimension") or 0) == int(config.dimension)
+                    )
+                )
+                if homogeneous:
+                    db_store.record_embedding_projection(config.model, config.dimension)
+            plan["coverage_after"] = embedding_coverage(index_data)
+            return plan
+        except Exception as exc:
+            last_error = str(exc)[:500]
+            db_store.finish_embedding_run(run_id, "failed", plan["embedded"], plan["failed_batches"], last_error)
+            raise
     finally:
         lock.release()

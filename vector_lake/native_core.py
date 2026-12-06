@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-EXPECTED_CORE_VERSION = "0.2.9"
+EXPECTED_CORE_VERSION = "0.2.10"
 
 _LOG = logging.getLogger("vector-lake-native")
 _WARNED_MISMATCHES: set[tuple[str, str]] = set()

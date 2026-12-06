@@ -58,7 +58,7 @@ def codex_brain_root() -> Path:
 
 def is_within_host_home(path: "str | os.PathLike[str]") -> bool:
     """True when ``path`` resolves under a known host home directory."""
-    resolved = Path(path).resolve()
+    resolved = Path(os.path.expanduser(str(path))).resolve()
     return any(resolved.is_relative_to(root) for root in host_home_dirs())
 
 
@@ -98,8 +98,18 @@ def payload_root_from_env() -> Path | None:
     mem_override = (os.environ.get("VECTOR_LAKE_MEMORY_DIR") or "").strip()
     if mem_override:
         disallowed.add(_resolve(mem_override))
+    config_path = get_extension_root() / "config.json"
+    if config_path.is_file():
+        try:
+            import json
+            raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            cfg_mem = raw_cfg.get("memory_dir") if isinstance(raw_cfg, dict) else None
+            if isinstance(cfg_mem, str) and cfg_mem.strip():
+                disallowed.add(_resolve(cfg_mem.strip()))
+        except (OSError, ValueError):
+            pass
     disallowed.add(legacy_memory_root())
-    if resolved in disallowed:
+    if any(resolved == target or target.is_relative_to(resolved) for target in disallowed):
         raise PayloadRootError(
             f"VECTOR_LAKE_PAYLOAD_ROOT={raw!r} resolves to {resolved}, which is too broad "
             "and would make the payload sandbox vacuous. Point it at a dedicated directory instead."

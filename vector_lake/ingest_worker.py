@@ -79,9 +79,10 @@ def process_jobs():
     for job in jobs:
         job_id = job["job_id"]
         task_type = job["task_type"]
-        payload = json.loads(job["payload"])
+        task_path = None
         
         try:
+            payload = json.loads(job["payload"])
             log.info(f"Dispatched job {job_id} of type {task_type}")
             
             if task_type == "ingest":
@@ -124,18 +125,58 @@ def process_jobs():
                 )
                 mark_job_awaiting_subagent(job_id, str(task_path),
                                           dispatch_payload=payload, dispatch_claim=job)
-                log.info(f"Created subagent ingest task for job {job_id}: {task_path}")
+                handoff_path = str(task_path)
+                task_path = None
+                log.info(f"Created subagent ingest task for job {job_id}: {handoff_path}")
                 
             else:
                 fail_dispatch_claim(job, f"Unknown task_type {task_type}")
                 
         except DispatchClaimLost as e:
+            if task_path is not None:
+                try:
+                    from vector_lake.subagent_handoff import remove_subagent_task
+
+                    remove_subagent_task(str(task_path))
+                except OSError:
+                    pass
             log.warning("Job %s handoff withheld: %s", job_id, e)
         except Exception as e:
+            if task_path is not None:
+                try:
+                    from vector_lake.subagent_handoff import remove_subagent_task
+
+                    remove_subagent_task(str(task_path))
+                except OSError:
+                    pass
             err_str = str(e)
             if "source changed" in err_str.lower() or "stale raw-input job" in err_str.lower():
                 log.info("Job %s superseded: source changed on disk before dispatch", job_id)
-                update_job_status(job_id, "superseded", error_msg=err_str)
+                from datetime import datetime, timezone
+                from vector_lake.db_store import _dispatch_claim_current, get_connection, transaction
+
+                now_iso = datetime.now(timezone.utc).isoformat()
+                updated = False
+                with transaction():
+                    conn = get_connection()
+                    if _dispatch_claim_current(conn, job, now_iso):
+                        cur = conn.execute(
+                            "UPDATE jobs SET status = 'superseded', error_msg = ?, updated_at = ?, "
+                            "lease_until = NULL, lease_owner = NULL, lease_token = NULL "
+                            "WHERE job_id = ? AND status = 'dispatched' AND lease_until = ? "
+                            "AND updated_at = ? AND payload = ?",
+                            (
+                                err_str,
+                                now_iso,
+                                job_id,
+                                job["lease_until"],
+                                job["updated_at"],
+                                job["payload"],
+                            ),
+                        )
+                        updated = cur.rowcount == 1
+                if not updated:
+                    log.warning("Job %s supersession withheld: dispatch claim no longer owned", job_id)
             else:
                 log.error(f"Job {job_id} failed: {e}")
                 if not fail_dispatch_claim(job, err_str):
