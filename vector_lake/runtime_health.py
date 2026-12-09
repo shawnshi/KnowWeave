@@ -300,33 +300,34 @@ def assess_runtime_health(
     if index_available:
         try:
             st = index_path.stat()
-            cache_stamp = (str(index_path), st.st_mtime_ns, st.st_size)
-            cached_keys = None
-            with _INDEX_KEYS_LOCK:
-                if _INDEX_KEYS_CACHE.get("stamp") == cache_stamp and _INDEX_KEYS_CACHE.get("keys") is not None:
-                    cached_keys = set(_INDEX_KEYS_CACHE["keys"])
-            if cached_keys is not None:
-                index_keys = cached_keys
-            else:
-                loaded_from_proj = False
-                if st.st_size >= 512 * 1024:
-                    from vector_lake import page_index_projection
-                    if page_index_projection.projection_is_current():
-                        index_keys = {
-                            str(row[0])
-                            for row in conn.execute(
-                                "SELECT node_key FROM page_index_nodes WHERE node_key NOT LIKE 'System_%'"
-                            )
-                        }
-                        loaded_from_proj = True
-                if not loaded_from_proj:
-                    index_keys = {
-                        key for key in json.loads(index_path.read_text(encoding="utf-8")).get("nodes", {})
-                        if not str(key).startswith("System_")
-                    }
+            if not write_gate_only:
+                cache_stamp = (str(index_path), st.st_mtime_ns, st.st_size)
+                cached_keys = None
                 with _INDEX_KEYS_LOCK:
-                    _INDEX_KEYS_CACHE["stamp"] = cache_stamp
-                    _INDEX_KEYS_CACHE["keys"] = frozenset(index_keys)
+                    if _INDEX_KEYS_CACHE.get("stamp") == cache_stamp and _INDEX_KEYS_CACHE.get("keys") is not None:
+                        cached_keys = set(_INDEX_KEYS_CACHE["keys"])
+                if cached_keys is not None:
+                    index_keys = cached_keys
+                else:
+                    loaded_from_proj = False
+                    if st.st_size >= 512 * 1024:
+                        from vector_lake import page_index_projection
+                        if page_index_projection.projection_is_current():
+                            index_keys = {
+                                str(row[0])
+                                for row in conn.execute(
+                                    "SELECT node_key FROM page_index_nodes WHERE node_key NOT LIKE 'System_%'"
+                                )
+                            }
+                            loaded_from_proj = True
+                    if not loaded_from_proj:
+                        index_keys = {
+                            key for key in json.loads(index_path.read_text(encoding="utf-8")).get("nodes", {})
+                            if not str(key).startswith("System_")
+                        }
+                    with _INDEX_KEYS_LOCK:
+                        _INDEX_KEYS_CACHE["stamp"] = cache_stamp
+                        _INDEX_KEYS_CACHE["keys"] = frozenset(index_keys)
         except Exception as exc:
             index_keys = set()
             issues.append(f"index_unreadable:{exc}")
@@ -369,15 +370,16 @@ def assess_runtime_health(
             if stamp is not None:
                 state = page_index_projection.projection_state() or {}
                 marker = page_index_projection.projection_stale()
+                proj_current = page_index_projection.projection_is_current()
                 detail["page_index_projection"] = {
-                    "current": page_index_projection.projection_is_current(),
+                    "current": proj_current,
                     "index_stamp": list(stamp),
                     "recorded_stamp": [state.get("index_mtime"), state.get("index_size")],
                     "edge_count": state.get("edge_count"),
                     "recorded_at": state.get("updated_at"),
                     "writer_failure": (marker or {}).get("reason"),
                 }
-                if not page_index_projection.projection_is_current():
+                if not proj_current:
                     behind = (
                         "page_index_projection_behind:"
                         f"recorded={state.get('index_mtime')}/{state.get('index_size')} "

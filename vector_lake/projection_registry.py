@@ -427,15 +427,24 @@ def reconcile(only: str | None = None, dry_run: bool = False) -> dict[str, dict]
     with ``repair is None`` is reported as ``manual`` with its entry point -- never silently skipped.
     """
     results: dict[str, dict] = {}
-    for projection in registry():
-        if only and projection.name != only:
-            continue
-        try:
-            state, detail = projection.health()
-        except Exception as exc:  # noqa: BLE001 - one broken probe must not stop sibling projections
-            state, detail = DEGRADED, f"probe failed: {type(exc).__name__}: {exc}"
-            results[projection.name] = {"action": "failed", "state": state, "detail": detail, "error": detail}
-            continue
+    pre_token = _COUNT_SCOPE.set({})
+    try:
+        items = list(registry())
+        probed: list[tuple[Projection, str, str]] = []
+        for projection in items:
+            if only and projection.name != only:
+                continue
+            try:
+                state, detail = projection.health()
+            except Exception as exc:  # noqa: BLE001 - one broken probe must not stop sibling projections
+                state, detail = DEGRADED, f"probe failed: {type(exc).__name__}: {exc}"
+                results[projection.name] = {"action": "failed", "state": state, "detail": detail, "error": detail}
+                continue
+            probed.append((projection, state, detail))
+    finally:
+        _COUNT_SCOPE.reset(pre_token)
+
+    for projection, state, detail in probed:
         if state == HEALTHY:
             results[projection.name] = {"action": "none", "state": state, "detail": detail}
             continue
@@ -450,7 +459,11 @@ def reconcile(only: str | None = None, dry_run: bool = False) -> dict[str, dict]
             continue
         try:
             repair_result = str(projection.repair())[:400]
-            post_state, post_detail = projection.health()
+            post_token = _COUNT_SCOPE.set({})
+            try:
+                post_state, post_detail = projection.health()
+            finally:
+                _COUNT_SCOPE.reset(post_token)
             results[projection.name] = {
                 "action": "repaired" if post_state == HEALTHY else "failed",
                 "state": state, "detail": detail, "result": repair_result,

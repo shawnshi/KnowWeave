@@ -156,7 +156,9 @@ def _signal_outbox_consumer():
     silently dead and every projection update waits for the next poll tick.
     """
     try:
-        atomic_write_text(get_outbox_signal_path(), "1")
+        sig_path = get_outbox_signal_path()
+        sig_path.parent.mkdir(parents=True, exist_ok=True)
+        sig_path.write_text("1", encoding="utf-8")
     except OSError as exc:
         log.warning(f"Could not write outbox wake-up hint: {exc}")
 

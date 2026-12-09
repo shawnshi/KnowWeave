@@ -165,8 +165,11 @@ def author_page_keys(*, refresh: bool = False) -> frozenset[str]:
         # way: an insert or delete moves ``COUNT(*)``, and any update sets ``updated_at`` to now,
         # which moves ``MAX(updated_at)``.  (The read itself is still a scan -- an index on
         # ``jobs(updated_at)`` is the follow-up, measured at 259 ms for this key.)
+        placeholders = ",".join("?" for _ in _SUCCESS_STATES)
         ledger = connection.execute(
             "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM jobs"
+            f" WHERE task_type = 'ingest' AND status IN ({placeholders})",
+            _SUCCESS_STATES,
         ).fetchone()
         # The trace half depends on the projection, not on the ledger: a rebuild can rewrite a
         # page's ``sources`` without any job moving, so the projection's own stamp is part of the

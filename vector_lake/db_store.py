@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -41,36 +42,26 @@ def get_db_path() -> Path:
     return get_meta_dir() / "vector_lake.db"
 
 def _sqlite_mmap_bytes() -> int:
-    """``VECTOR_LAKE_SQLITE_MMAP_BYTES``, default 256 MiB, 0 disables.
-
-    A memory-mapped file lets every connection read through the OS page cache instead of each
-    connection maintaining its own, and it is virtual: pages are faulted in on use, so the mapped
-    size is not resident.  Measured on the live 2.4 GB lake, the payload scan of a 30 613-row
-    scoped read went 1 149 ms -> 884 ms with this alone; raising ``cache_size`` as well helped less
-    than the mapping did and duplicates memory per connection.
-    """
+    """``VECTOR_LAKE_SQLITE_MMAP_BYTES``, default 1 GiB on 64-bit (256 MiB on 32-bit), 0 disables."""
     raw = os.environ.get("VECTOR_LAKE_SQLITE_MMAP_BYTES")
+    default_bytes = 1073741824 if sys.maxsize > 2**32 else 268435456
     if raw is None or not str(raw).strip():
-        return 268435456
+        return default_bytes
     try:
         return max(0, int(str(raw).strip()))
     except ValueError:
-        return 268435456
+        return default_bytes
 
 
 def _sqlite_cache_kib() -> int:
-    """``VECTOR_LAKE_SQLITE_CACHE_KIB``, default -2000 (2 MiB) as before.
-
-    Negative values are KiB in SQLite's units.  The default is deliberately unchanged: the mapping
-    above covers the read path without per-connection duplication.
-    """
+    """``VECTOR_LAKE_SQLITE_CACHE_KIB``, default -32768 (32 MiB)."""
     raw = os.environ.get("VECTOR_LAKE_SQLITE_CACHE_KIB")
     if raw is None or not str(raw).strip():
-        return -2000
+        return -32768
     try:
         return int(str(raw).strip())
     except ValueError:
-        return -2000
+        return -32768
 
 
 def _sqlite_page_size() -> int:
@@ -101,6 +92,7 @@ def _apply_connection_pragmas(conn: sqlite3.Connection) -> None:
         "PRAGMA synchronous=NORMAL",
         "PRAGMA foreign_keys=ON",
         "PRAGMA temp_store=MEMORY",
+        "PRAGMA journal_size_limit=67108864",
         f"PRAGMA mmap_size={_sqlite_mmap_bytes()}",
         f"PRAGMA cache_size={_sqlite_cache_kib()}",
     ):
@@ -187,9 +179,15 @@ def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
     return "database is locked" in message or "database table is locked" in message
 
 
-def _arm_busy_timeout(conn: sqlite3.Connection, remaining_seconds: float) -> None:
+def _arm_busy_timeout(
+    conn: sqlite3.Connection,
+    remaining_seconds: float,
+    *,
+    max_seconds: float | None = None,
+) -> None:
     """Point ``PRAGMA busy_timeout`` at the remaining lock budget."""
-    budget_ms = max(1, int(min(remaining_seconds, DB_BUSY_TIMEOUT_MS / 1000.0) * 1000))
+    cap = DB_BUSY_TIMEOUT_MS / 1000.0 if max_seconds is None else max(0.001, float(max_seconds))
+    budget_ms = max(1, int(min(remaining_seconds, cap) * 1000))
     try:
         conn.execute(f"PRAGMA busy_timeout={budget_ms:d}")
     except sqlite3.OperationalError as exc:
@@ -479,9 +477,6 @@ def _create_operational_memory_index(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_om_index_type_state "
         "ON operational_memory_index (memory_type, validity_state)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_om_index_type ON operational_memory_index (memory_type)"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_om_index_page_key "
@@ -1255,6 +1250,9 @@ _SCHEMA_SENTINELS: tuple[str, ...] = (
     # database looks complete and keeps the triggers that numbered a document by the projection's
     # row id -- while the new read path resolves those numbers through this table.
     "operational_memory_gram_docs",
+    "cache_revisions",
+    "claim_relation_links",
+    "om_relation_links",
 )
 
 
@@ -1537,6 +1535,10 @@ _LEGACY_SCHEMA_PRUNES: tuple[
         "2026-10-18-drop-timeline-redundant-indexes",
         (_prune_timeline_redundant_indexes,),
     ),
+    (
+        "2026-12-09-drop-om-index-type-prefix",
+        (lambda conn: conn.execute("DROP INDEX IF EXISTS idx_om_index_type"),),
+    ),
 )
 
 _SCHEMA_MIGRATIONS_DDL = """
@@ -1587,10 +1589,11 @@ def apply_legacy_schema_prunes() -> list[str]:
     Returns the migration names this call actually applied.
     """
     conn = get_connection()
+    recorded = _recorded_prunes(conn)
     pending = [
         (name, steps)
         for name, steps in _LEGACY_SCHEMA_PRUNES
-        if name not in _recorded_prunes(conn)
+        if name not in recorded
     ]
     completed: list[str] = []
     for name, steps in pending:
@@ -1834,16 +1837,8 @@ def _page_index_state_format_is_stale(conn: sqlite3.Connection) -> bool:
 
 
 def _jobs_ledger_index_is_stale(conn: sqlite3.Connection) -> bool:
-    """Whether the jobs table lacks ``idx_jobs_updated_at``.
-
-    Same reason :func:`_om_probability_format_is_stale` exists: ``CREATE INDEX`` lives inside
-    ``_init_db_once``, and ``init_db()`` short-circuits whenever the schema already looks complete,
-    so a new index added there would only ever reach databases created after the change.  On this
-    host that was measurable -- the index was created by hand at 151 ms and the author facet's
-    invalidation read went from 146 ms to 0.2 ms, while a fresh ``init_db()`` kept skipping it.
-    Requiring the index here makes the DDL run exactly once on an existing database.
-    """
-    return not {"idx_jobs_updated_at"} <= _index_names(conn)
+    """Whether the jobs table lacks ``idx_jobs_updated_at`` or ``idx_jobs_author_facet``."""
+    return not {"idx_jobs_updated_at", "idx_jobs_author_facet"} <= _index_names(conn)
 
 
 def _alias_registry_value_index_is_stale(conn: sqlite3.Connection) -> bool:
@@ -1882,6 +1877,33 @@ def _search_state_rowid_is_stale(conn: sqlite3.Connection) -> bool:
         return True
 
 
+def get_cache_revision(conn: sqlite3.Connection, scope: str) -> int | None:
+    """Return the monotonic revision counter for ``scope``, or ``None`` if unavailable."""
+    try:
+        row = conn.execute("SELECT rev FROM cache_revisions WHERE scope = ?", (scope,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return int(row[0]) if row is not None else 0
+
+
+def optimize_database(conn: sqlite3.Connection | None = None) -> None:
+    """Refresh SQLite query planner statistics when the connection is writable."""
+    conn = conn or get_connection()
+    try:
+        if bool(conn.execute("PRAGMA query_only").fetchone()[0]):
+            return
+        conn.execute("PRAGMA analysis_limit=400")
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone():
+            conn.execute("ANALYZE")
+        conn.execute("PRAGMA optimize")
+    except sqlite3.OperationalError as exc:
+        log.debug("SQLite optimize skipped: %s", exc)
+
+
+def _claim_graph_edges_target_index_is_stale(conn: sqlite3.Connection) -> bool:
+    return "idx_claim_graph_edges_target" not in _index_names(conn)
+
+
 def init_db():
     db_path = get_db_path()
     db_key = str(db_path.resolve())
@@ -1903,6 +1925,7 @@ def init_db():
             and not _jobs_ledger_index_is_stale(get_connection())
             and not _alias_registry_value_index_is_stale(get_connection())
             and not _search_state_rowid_is_stale(get_connection())
+            and not _claim_graph_edges_target_index_is_stale(get_connection())
         ):
             # The DDL would be a no-op, and running it would block every reader
             # behind the writer's lock.  Keep the cheap gap-fill so a writer that
@@ -2198,6 +2221,10 @@ def _init_db_once(db_key: str):
                 PRIMARY KEY (source_id, target_id, relation)
             )
         """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claim_graph_edges_target "
+            "ON claim_graph_edges(target_id)"
+        )
         conn.execute("""
             CREATE TABLE IF NOT EXISTS timeline_events (
                 id TEXT PRIMARY KEY,
@@ -2315,6 +2342,9 @@ def _init_db_once(db_key: str):
         # The index makes both halves an index-only lookup, so the facet can cheaply notice a
         # ledger change instead of being recomputed on every query.
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_updated_at ON jobs(updated_at)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_author_facet ON jobs(task_type, status, updated_at)"
+        )
 
         # Alias lookups filter on ``value``; without this the 12k-row registry is a full scan per
         # call (4.386 ms measured, 2 805 calls in one lint pass).
@@ -2359,7 +2389,191 @@ def _init_db_once(db_key: str):
             # Older SQLite versions might not support expression indexes
             import logging
             logging.getLogger("vector-lake-db").warning(f"Could not create JSON expression indexes: {e}")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS cache_revisions (
+                scope TEXT PRIMARY KEY,
+                rev INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        for tbl, scope, suffix in (
+            ("page_index_nodes", "page_index_nodes", "page_nodes"),
+            ("operational_memory", "operational_memory", "om"),
+            ("timeline_events", "timeline", "tl_events"),
+            ("entities", "timeline", "tl_entities"),
+        ):
+            for op, tr_name in (("INSERT", f"trg_rev_{suffix}_ins"), ("UPDATE", f"trg_rev_{suffix}_upd"), ("DELETE", f"trg_rev_{suffix}_del")):
+                conn.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS {tr_name}
+                    AFTER {op} ON {tbl}
+                    BEGIN
+                        INSERT INTO cache_revisions (scope, rev) VALUES ('{scope}', 1)
+                        ON CONFLICT(scope) DO UPDATE SET rev = rev + 1;
+                    END
+                """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_rev_tl_claims_ins
+            AFTER INSERT ON claims
+            WHEN NEW.f_claim_type = 'timeline-event'
+            BEGIN
+                INSERT INTO cache_revisions (scope, rev) VALUES ('timeline', 1)
+                ON CONFLICT(scope) DO UPDATE SET rev = rev + 1;
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_rev_tl_claims_upd
+            AFTER UPDATE ON claims
+            WHEN NEW.f_claim_type = 'timeline-event' OR OLD.f_claim_type = 'timeline-event'
+            BEGIN
+                INSERT INTO cache_revisions (scope, rev) VALUES ('timeline', 1)
+                ON CONFLICT(scope) DO UPDATE SET rev = rev + 1;
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_rev_tl_claims_del
+            AFTER DELETE ON claims
+            WHEN OLD.f_claim_type = 'timeline-event'
+            BEGIN
+                INSERT INTO cache_revisions (scope, rev) VALUES ('timeline', 1)
+                ON CONFLICT(scope) DO UPDATE SET rev = rev + 1;
+            END
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS claim_relation_links (
+                source_id TEXT NOT NULL,
+                relation TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                PRIMARY KEY (source_id, relation, target_id)
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claim_relation_links_target "
+            "ON claim_relation_links(relation, target_id)"
+        )
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_claim_rel_links_insert
+            AFTER INSERT ON claims
+            WHEN NEW.data_json IS NOT NULL AND json_valid(NEW.data_json)
+            BEGIN
+                INSERT OR IGNORE INTO claim_relation_links (source_id, relation, target_id)
+                SELECT NEW.claim_id, 'contradicts', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.contradicts')
+                WHERE value IS NOT NULL AND CAST(value AS TEXT) != '';
+                INSERT OR IGNORE INTO claim_relation_links (source_id, relation, target_id)
+                SELECT NEW.claim_id, 'supersedes', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.supersedes')
+                WHERE value IS NOT NULL AND CAST(value AS TEXT) != '';
+                INSERT OR IGNORE INTO claim_relation_links (source_id, relation, target_id)
+                SELECT NEW.claim_id, 'revision_of', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.revision_of')
+                WHERE value IS NOT NULL AND CAST(value AS TEXT) != '';
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_claim_rel_links_update
+            AFTER UPDATE OF data_json ON claims
+            BEGIN
+                DELETE FROM claim_relation_links WHERE source_id = OLD.claim_id;
+                INSERT OR IGNORE INTO claim_relation_links (source_id, relation, target_id)
+                SELECT NEW.claim_id, 'contradicts', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.contradicts')
+                WHERE NEW.data_json IS NOT NULL AND json_valid(NEW.data_json)
+                  AND value IS NOT NULL AND CAST(value AS TEXT) != '';
+                INSERT OR IGNORE INTO claim_relation_links (source_id, relation, target_id)
+                SELECT NEW.claim_id, 'supersedes', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.supersedes')
+                WHERE NEW.data_json IS NOT NULL AND json_valid(NEW.data_json)
+                  AND value IS NOT NULL AND CAST(value AS TEXT) != '';
+                INSERT OR IGNORE INTO claim_relation_links (source_id, relation, target_id)
+                SELECT NEW.claim_id, 'revision_of', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.revision_of')
+                WHERE NEW.data_json IS NOT NULL AND json_valid(NEW.data_json)
+                  AND value IS NOT NULL AND CAST(value AS TEXT) != '';
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_claim_rel_links_delete
+            AFTER DELETE ON claims
+            BEGIN
+                DELETE FROM claim_relation_links WHERE source_id = OLD.claim_id;
+            END
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS om_relation_links (
+                memory_id TEXT NOT NULL,
+                relation TEXT NOT NULL,
+                target_claim_id TEXT NOT NULL,
+                PRIMARY KEY (memory_id, relation, target_claim_id)
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_om_relation_links_target "
+            "ON om_relation_links(relation, target_claim_id)"
+        )
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_om_rel_links_insert
+            AFTER INSERT ON operational_memory
+            WHEN NEW.data_json IS NOT NULL AND json_valid(NEW.data_json)
+            BEGIN
+                INSERT OR IGNORE INTO om_relation_links (memory_id, relation, target_claim_id)
+                SELECT NEW.memory_id, 'supersedes_claim_ids', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.supersedes_claim_ids')
+                WHERE value IS NOT NULL AND CAST(value AS TEXT) != '';
+                INSERT OR IGNORE INTO om_relation_links (memory_id, relation, target_claim_id)
+                SELECT NEW.memory_id, 'contradicts_claim_ids', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.contradicts_claim_ids')
+                WHERE value IS NOT NULL AND CAST(value AS TEXT) != '';
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_om_rel_links_update
+            AFTER UPDATE OF data_json ON operational_memory
+            BEGIN
+                DELETE FROM om_relation_links WHERE memory_id = OLD.memory_id;
+                INSERT OR IGNORE INTO om_relation_links (memory_id, relation, target_claim_id)
+                SELECT NEW.memory_id, 'supersedes_claim_ids', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.supersedes_claim_ids')
+                WHERE NEW.data_json IS NOT NULL AND json_valid(NEW.data_json)
+                  AND value IS NOT NULL AND CAST(value AS TEXT) != '';
+                INSERT OR IGNORE INTO om_relation_links (memory_id, relation, target_claim_id)
+                SELECT NEW.memory_id, 'contradicts_claim_ids', CAST(value AS TEXT)
+                FROM json_each(NEW.data_json, '$.contradicts_claim_ids')
+                WHERE NEW.data_json IS NOT NULL AND json_valid(NEW.data_json)
+                  AND value IS NOT NULL AND CAST(value AS TEXT) != '';
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS trg_om_rel_links_delete
+            AFTER DELETE ON operational_memory
+            BEGIN
+                DELETE FROM om_relation_links WHERE memory_id = OLD.memory_id;
+            END
+        """)
+        if not conn.execute(
+            "SELECT 1 FROM cache_revisions WHERE scope = '__relation_links_v1__'"
+        ).fetchone():
+            for field in ("contradicts", "supersedes", "revision_of"):
+                conn.execute(
+                    "INSERT OR IGNORE INTO claim_relation_links (source_id, relation, target_id) "
+                    f"SELECT c.claim_id, ?, CAST(r.value AS TEXT) "
+                    f"FROM claims c, json_each(c.data_json, '$.{field}') r "
+                    "WHERE c.data_json IS NOT NULL AND json_valid(c.data_json) "
+                    "AND r.value IS NOT NULL AND CAST(r.value AS TEXT) != ''",
+                    (field,),
+                )
+            for field in ("supersedes_claim_ids", "contradicts_claim_ids"):
+                conn.execute(
+                    "INSERT OR IGNORE INTO om_relation_links (memory_id, relation, target_claim_id) "
+                    f"SELECT m.memory_id, ?, CAST(r.value AS TEXT) "
+                    f"FROM operational_memory m, json_each(m.data_json, '$.{field}') r "
+                    "WHERE m.data_json IS NOT NULL AND json_valid(m.data_json) "
+                    "AND r.value IS NOT NULL AND CAST(r.value AS TEXT) != ''",
+                    (field,),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO cache_revisions (scope, rev) VALUES ('__relation_links_v1__', 1)"
+            )
     _INITIALIZED_DB_PATHS.add(db_key)
+    optimize_database(conn)
 
 
 
@@ -3395,6 +3609,18 @@ def clear_failed_outbox_rows(filename: str | None = None) -> int:
 def claim_mutation_outbox(limit: int = 50, lease_seconds: int = 120, *, lease_owner: str | None = None, max_attempts: int = 3) -> list[dict]:
     ensure_mutation_outbox_fencing()
     conn = get_connection()
+    now_probe = datetime.now(timezone.utc).isoformat()
+    if (
+        conn.execute(
+            "SELECT 1 FROM mutation_outbox WHERE "
+            "(status='pending' AND julianday(COALESCE(available_at,created_at))<=julianday(?)) "
+            "OR (status='processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until)<=julianday(?))) "
+            "LIMIT 1",
+            (now_probe, now_probe),
+        ).fetchone()
+        is None
+    ):
+        return []
     owner = lease_owner or f"{os.getpid()}:{uuid.uuid4().hex}"
     attempt_cap = max(1, int(max_attempts))
     with transaction():
@@ -3436,6 +3662,27 @@ def complete_mutation_outbox(outbox_id: int, *, claim: dict):
                                (now, outbox_id, row["lease_owner"], row["lease_token"], row["lease_generation"], row["projection_generation"], now)).rowcount
         if changed != 1:
             raise MutationClaimLost("Outbox completion lost its processing lease")
+
+
+def complete_mutation_outbox_batch(items: list[tuple[int, dict]]) -> None:
+    """Complete multiple claimed outbox intents in a single write transaction."""
+    if not items:
+        return
+    conn = get_connection()
+    with transaction():
+        now = datetime.now(timezone.utc).isoformat()
+        for outbox_id, claim in items:
+            row = validate_mutation_claim(claim)
+            if row["id"] != outbox_id:
+                raise MutationClaimLost("Claim addresses a different outbox intent")
+            changed = conn.execute(
+                "UPDATE mutation_outbox SET status='completed',completed_at=?,lease_until=NULL,last_error=NULL "
+                "WHERE id=? AND status='processing' AND lease_owner=? AND lease_token=? AND lease_generation=? "
+                "AND projection_generation=? AND lease_until>?",
+                (now, outbox_id, row["lease_owner"], row["lease_token"], row["lease_generation"], row["projection_generation"], now),
+            ).rowcount
+            if changed != 1:
+                raise MutationClaimLost("Outbox completion lost its processing lease")
 
 
 def fail_mutation_outbox(outbox_id: int, error: str, max_attempts: int = 3, backoff_base: float = 2.0, *, claim: dict) -> str:
@@ -3579,7 +3826,12 @@ def reclaim_free_space(
         return result
 
     started = time.monotonic()
-    _arm_busy_timeout(conn, 600.0)
+    _arm_busy_timeout(conn, 600.0, max_seconds=600.0)
+    prev_mmap_row = conn.execute("PRAGMA mmap_size").fetchone()
+    prev_mmap = int(prev_mmap_row[0]) if prev_mmap_row else 0
+    if prev_mmap > 0:
+        # Windows prevents SetEndOfFile truncation on a file with an active mmap view.
+        conn.execute("PRAGMA mmap_size = 0")
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         desired_page_size = _sqlite_page_size()
@@ -3609,6 +3861,8 @@ def reclaim_free_space(
                     exc,
                 )
         try:
+            if int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2:
+                conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
             conn.execute("VACUUM")
         finally:
             if switched_journal_mode:
@@ -3616,7 +3870,13 @@ def reclaim_free_space(
                     conn.execute("PRAGMA journal_mode=WAL")
                 except sqlite3.OperationalError as exc:
                     log.error("Could not restore PRAGMA journal_mode=WAL after VACUUM: %s", exc)
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
+        if prev_mmap > 0:
+            try:
+                conn.execute(f"PRAGMA mmap_size = {prev_mmap}")
+            except sqlite3.Error as exc:
+                log.warning("Could not restore PRAGMA mmap_size=%s after VACUUM: %s", prev_mmap, exc)
         _arm_busy_timeout(conn, DB_BUSY_TIMEOUT_MS / 1000.0)
     after = free_space_report(conn)
     result.update(
@@ -3636,6 +3896,51 @@ def reclaim_free_space(
         result["seconds"],
     )
     return result
+
+
+def incremental_vacuum(
+    conn: sqlite3.Connection | None = None,
+    pages: int = 4096,
+) -> dict:
+    """Reclaim up to ``pages`` freelist pages without a full VACUUM when ``auto_vacuum = INCREMENTAL``."""
+    conn = conn or get_connection()
+    before = free_space_report(conn)
+    if before["auto_vacuum"] != 2 or before["free_pages"] <= 0 or conn.in_transaction:
+        return {
+            **before,
+            "reclaimed_pages": 0,
+            "reclaimed_bytes": 0,
+            "ran": False,
+        }
+    page_budget = max(1, int(pages))
+    conn.execute(f"PRAGMA incremental_vacuum({page_budget})")
+    after = free_space_report(conn)
+    reclaimed_pages = max(0, before["free_pages"] - after["free_pages"])
+    return {
+        **after,
+        "reclaimed_pages": reclaimed_pages,
+        "reclaimed_bytes": reclaimed_pages * after["page_size"],
+        "ran": True,
+    }
+
+
+def _compact_job_payload_if_terminal(conn: sqlite3.Connection, job_id: str) -> None:
+    """Strip bulky prompt blobs once a job enters a terminal state inside the active transaction."""
+    from vector_lake import ledger_retention
+
+    row = conn.execute("SELECT payload FROM jobs WHERE job_id = ?", (str(job_id),)).fetchone()
+    if row is None or not row[0]:
+        return
+    try:
+        payload = json.loads(row[0])
+    except (TypeError, ValueError):
+        return
+    compacted, changed = ledger_retention.compact_terminal_job_payload(payload)
+    if changed:
+        conn.execute(
+            "UPDATE jobs SET payload = ? WHERE job_id = ?",
+            (json.dumps(compacted, ensure_ascii=False), str(job_id)),
+        )
 
 
 def get_processed_files() -> dict[str, str]:
@@ -3798,6 +4103,18 @@ MAX_INGEST_ATTEMPTS = 3
 def claim_pending_jobs(limit: int = 10, lease_seconds: int = 300) -> list[dict]:
     init_db()
     conn = get_connection()
+    now_probe = datetime.now(timezone.utc).isoformat()
+    if (
+        conn.execute(
+            "SELECT 1 FROM jobs WHERE task_type != 'ingest_recompile' AND "
+            "((status IN ('queued', 'failed') AND retries < ? AND julianday(COALESCE(available_at, created_at)) <= julianday(?)) "
+            "OR (status = 'dispatched' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?)))) "
+            "LIMIT 1",
+            (MAX_INGEST_ATTEMPTS, now_probe, now_probe),
+        ).fetchone()
+        is None
+    ):
+        return []
     with transaction():
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
@@ -3906,6 +4223,18 @@ def claim_subagent_jobs(
 
     init_db()
     conn = get_connection()
+    now_probe = datetime.now(timezone.utc).isoformat()
+    if (
+        conn.execute(
+            "SELECT 1 FROM jobs WHERE task_type IN ('ingest', 'ingest_recompile') AND "
+            "(status = 'awaiting_subagent' OR "
+            "(status = 'subagent_processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?)))) "
+            "LIMIT 1",
+            (now_probe,),
+        ).fetchone()
+        is None
+    ):
+        return []
     owner = str(
         lease_owner
         or os.environ.get("VECTOR_LAKE_SUBAGENT_RUN_ID")
@@ -4043,6 +4372,7 @@ def finalize_ingest_job(
     )
     if cursor.rowcount != 1:
         raise ValueError(f"Ingest job {job_id} is no longer finalizable")
+    _compact_job_payload_if_terminal(conn, str(job_id))
 
 def expire_stale_subagent_jobs(max_age_seconds: int = 86400) -> int:
     init_db()
@@ -4220,6 +4550,7 @@ def close_terminal_failed_jobs(source_ingested_only: bool = True) -> dict:
                 "WHERE job_id = ? AND status = 'failed'",
                 (now, job["job_id"]),
             )
+            _compact_job_payload_if_terminal(conn, str(job["job_id"]))
             closed.append(job["job_id"])
     return {"closed": closed, "kept": kept}
 
@@ -4334,6 +4665,8 @@ def update_job_status(job_id: str, status: str, error_msg: str = "", *, claim: d
                     completed_at = COALESCE(?, completed_at)
                 WHERE job_id = ?
             """, (status, error_msg, now_str, completed_at, job_id))
+            if status in {"finalized", "completed", "superseded", "cancelled"}:
+                _compact_job_payload_if_terminal(conn, str(job_id))
         return True
 
 
@@ -4356,7 +4689,7 @@ def backup_database(destination_path: str | Path | None = None):
         try:
             destination = sqlite3.connect(str(temporary))
             try:
-                get_connection().backup(destination)
+                get_connection().backup(destination, pages=256, sleep=0.01)
                 integrity = destination.execute("PRAGMA integrity_check").fetchone()[0]
                 if integrity != "ok":
                     raise RuntimeError(f"SQLite backup integrity check failed: {integrity}")

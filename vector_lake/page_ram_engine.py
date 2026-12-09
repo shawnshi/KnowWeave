@@ -14,6 +14,9 @@ from vector_lake.wiki_utils import get_meta_dir
 
 log = logging.getLogger("vector-lake-page-ram")
 
+DEFAULT_PAGE_RAM_MAX_BYTES = 128 * 1024 * 1024  # 128 MiB
+PAGE_STREAM_BATCH = 500
+
 _LOCK = threading.RLock()
 _SNAPSHOT: dict | None = None
 _PID = os.getpid()
@@ -134,9 +137,16 @@ def _acquire_page_index(conn: sqlite3.Connection):
         ).encode("utf-8")
 
         snap_path = _page_snapshot_path()
+        # Drop any stale resident snapshot before loading/building so two snapshots never coexist in RAM.
+        _SNAPSHOT = None
+        max_bytes = DEFAULT_PAGE_RAM_MAX_BYTES
         if snap_path is not None and hasattr(core.PageRamIndex, "load_snapshot"):
             loaded = core.PageRamIndex.load_snapshot(str(snap_path), stamp_bytes)
-            if loaded is not None and loaded.doc_count() == footprint[0]:
+            if (
+                loaded is not None
+                and loaded.doc_count() == footprint[0]
+                and (not hasattr(loaded, "ram_bytes") or loaded.ram_bytes() <= max_bytes)
+            ):
                 _SNAPSHOT = {
                     "db_path": db_path,
                     "dv": dv,
@@ -148,31 +158,65 @@ def _acquire_page_index(conn: sqlite3.Connection):
                 return loaded
 
         use_porter = bool(footprint[5])
-        try:
-            rows = [
-                (
-                    str(r[0] or ""),
-                    str(r[1] or ""),
-                    str(r[2] or ""),
-                    str(r[3] or ""),
-                    canonical_domain(r[4]).lower() if r[4] is not None else "",
-                    str(r[5] or "").lower(),
-                    str(r[6] or "").lower() in ("deprecated", "archived"),
-                    r[7] is not None,
-                )
-                for r in conn.execute(
-                    "SELECT w.node_key, w.title, w.summary, w.text, "
-                    "p.domain, p.topic_cluster, p.status, p.node_key "
-                    "FROM wiki_search_index w "
-                    "LEFT JOIN page_index_nodes p ON p.node_key = w.node_key"
-                )
-            ]
-        except sqlite3.Error:
-            return None
-        if not rows:
-            return None
+        sql = (
+            "SELECT w.node_key, w.title, w.summary, w.text, "
+            "p.domain, p.topic_cluster, p.status, p.node_key "
+            "FROM wiki_search_index w "
+            "LEFT JOIN page_index_nodes p ON p.node_key = w.node_key"
+        )
+        if hasattr(core, "PageRamIndexBuilder"):
+            builder = core.PageRamIndexBuilder(use_porter=use_porter, max_bytes=max_bytes)
+            total_rows = 0
+            try:
+                cur = conn.execute(sql)
+                while True:
+                    chunk = cur.fetchmany(PAGE_STREAM_BATCH)
+                    if not chunk:
+                        break
+                    total_rows += len(chunk)
+                    batch = [
+                        (
+                            str(r[0] or ""),
+                            str(r[1] or ""),
+                            str(r[2] or ""),
+                            str(r[3] or ""),
+                            canonical_domain(r[4]).lower() if r[4] is not None else "",
+                            str(r[5] or "").lower(),
+                            str(r[6] or "").lower() in ("deprecated", "archived"),
+                            r[7] is not None,
+                        )
+                        for r in chunk
+                    ]
+                    if not builder.add_batch(batch):
+                        return None
+            except sqlite3.Error:
+                return None
+            if total_rows == 0:
+                return None
+            idx = builder.finish()
+        else:
+            try:
+                rows = [
+                    (
+                        str(r[0] or ""),
+                        str(r[1] or ""),
+                        str(r[2] or ""),
+                        str(r[3] or ""),
+                        canonical_domain(r[4]).lower() if r[4] is not None else "",
+                        str(r[5] or "").lower(),
+                        str(r[6] or "").lower() in ("deprecated", "archived"),
+                        r[7] is not None,
+                    )
+                    for r in conn.execute(sql)
+                ]
+            except sqlite3.Error:
+                return None
+            if not rows:
+                return None
+            idx = core.PageRamIndex(rows, use_porter=use_porter)
 
-        idx = core.PageRamIndex(rows, use_porter=use_porter)
+        if hasattr(idx, "ram_bytes") and idx.ram_bytes() > max_bytes:
+            return None
         if snap_path is not None and hasattr(idx, "save_snapshot"):
             try:
                 idx.save_snapshot(str(snap_path), stamp_bytes)

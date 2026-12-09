@@ -775,15 +775,38 @@ def _upsert_canonical_records(table_name: str, key_name: str, records: list[dict
     )
 
 
+def _has_relation_links(conn: sqlite3.Connection) -> bool:
+    try:
+        return bool(
+            conn.execute(
+                "SELECT 1 FROM cache_revisions WHERE scope = '__relation_links_v1__'"
+            ).fetchone()
+        )
+    except sqlite3.OperationalError:
+        return False
+
+
 def _upsert_operational_memory_records(records: list[dict]):
     if not records:
         return
     conn = get_connection()
     now = _utc_now()
     conn.executemany(
-        "INSERT OR REPLACE INTO operational_memory "
+        "INSERT INTO operational_memory "
         "(memory_id, memory_type, score, status, ttl, data_json, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(memory_id) DO UPDATE SET "
+        "memory_type = excluded.memory_type, "
+        "score = excluded.score, "
+        "status = excluded.status, "
+        "ttl = excluded.ttl, "
+        "data_json = excluded.data_json, "
+        "updated_at = excluded.updated_at "
+        "WHERE memory_type IS NOT excluded.memory_type "
+        "OR score IS NOT excluded.score "
+        "OR status IS NOT excluded.status "
+        "OR ttl IS NOT excluded.ttl "
+        "OR data_json IS NOT excluded.data_json",
         [
             (
                 record["memory_id"],
@@ -832,16 +855,20 @@ def _refresh_operational_memory_delta(old_claim_ids: set[str], proposed_claims: 
                 (_json_id_list(changed_claim_ids),),
             ).fetchall()
         ]
-        conn.execute(
-            "DELETE FROM operational_memory "
-            "WHERE f_source_claim_id IN (SELECT value FROM json_each(?))",
-            (_json_id_list(changed_claim_ids),),
-        )
-
     new_memories = [
         _memory_object_from_claim(governance_metrics.annotate_claim_validity(record))
         for record in proposed_claims
     ]
+    new_memory_ids = {m["memory_id"] for m in new_memories}
+    obsolete_memory_ids = {
+        m["memory_id"] for m in old_memories if m.get("memory_id") and m["memory_id"] not in new_memory_ids
+    }
+    if obsolete_memory_ids:
+        conn.execute(
+            "DELETE FROM operational_memory "
+            "WHERE memory_id IN (SELECT value FROM json_each(?))",
+            (_json_id_list(obsolete_memory_ids),),
+        )
     _upsert_operational_memory_records(new_memories)
 
     related_claim_ids = set(changed_claim_ids)
@@ -869,13 +896,22 @@ def _refresh_operational_memory_delta(old_claim_ids: set[str], proposed_claims: 
             "WHERE f_source_claim_id IN (SELECT value FROM json_each(?))",
             (batch_json,),
         ).fetchall()
-        for field in ("supersedes_claim_ids", "contradicts_claim_ids"):
+        if _has_relation_links(conn):
             fetched_rows.extend(conn.execute(
-                "SELECT DISTINCT m.data_json FROM operational_memory m, "
-                f"json_each(m.data_json, '$.{field}') r "
-                "WHERE r.value IN (SELECT value FROM json_each(?))",
+                "SELECT DISTINCT m.data_json FROM om_relation_links l "
+                "JOIN operational_memory m ON m.memory_id = l.memory_id "
+                "WHERE l.relation IN ('supersedes_claim_ids', 'contradicts_claim_ids') "
+                "AND l.target_claim_id IN (SELECT value FROM json_each(?))",
                 (batch_json,),
             ).fetchall())
+        else:
+            for field in ("supersedes_claim_ids", "contradicts_claim_ids"):
+                fetched_rows.extend(conn.execute(
+                    "SELECT DISTINCT m.data_json FROM operational_memory m, "
+                    f"json_each(m.data_json, '$.{field}') r "
+                    "WHERE r.value IN (SELECT value FROM json_each(?))",
+                    (batch_json,),
+                ).fetchall())
         for row in fetched_rows:
             memory = json.loads(row["data_json"])
             mid = memory["memory_id"]
@@ -2351,20 +2387,34 @@ def build_claim_graph_projection(limit_nodes: int | None = None) -> dict:
     max_degree = 12
     entity_window = 6
     source_window = 4
-    entities = load_entities()["items"]
-    sources = load_sources()["items"]
-    if limit_nodes is None:
-        limit_nodes = 2500  # Hard cap to prevent 3D-force-graph from freezing the browser
-
     use_fast_sql = (
         getattr(annotated_claims, "__module__", None) == __name__
         and getattr(annotated_claims, "__qualname__", None) == "annotated_claims"
         and getattr(load_claims, "__module__", None) == __name__
         and getattr(load_claims, "__qualname__", None) == "load_claims"
     )
+    if limit_nodes is None:
+        limit_nodes = 2500  # Hard cap to prevent 3D-force-graph from freezing the browser
+
     if use_fast_sql:
         initialize_meta_store()
         conn = get_connection()
+        if getattr(load_entities, "__module__", None) == __name__ and getattr(load_entities, "__qualname__", None) == "load_entities":
+            entities = {
+                str(row[0]): {"canonical_name": row[1]}
+                for row in conn.execute("SELECT entity_id, canonical_name FROM entities")
+            }
+        else:
+            entities = load_entities()["items"]
+        if getattr(load_sources, "__module__", None) == __name__ and getattr(load_sources, "__qualname__", None) == "load_sources":
+            sources = {
+                str(row[0]): {"canonical_source_page": row[1]}
+                for row in conn.execute(
+                    "SELECT source_id, json_extract(data_json, '$.canonical_source_page') FROM sources"
+                )
+            }
+        else:
+            sources = load_sources()["items"]
         ranked = heapq.nlargest(
             max(0, int(limit_nodes)),
             conn.execute("SELECT claim_id, json_extract(data_json, '$.updated_at') FROM claims"),
@@ -2381,6 +2431,8 @@ def build_claim_graph_projection(limit_nodes: int | None = None) -> dict:
             ):
                 claims.append(governance_metrics.annotate_claim_validity(json.loads(row["data_json"])))
     else:
+        entities = load_entities()["items"]
+        sources = load_sources()["items"]
         claims = annotated_claims()
 
     # Sort claims by update time to ensure we keep the most recent/relevant if limiting
@@ -2739,6 +2791,8 @@ def record_prepared_change_sets(change_sets: list[dict]) -> int:
     """Persist prepared change sets once without scanning the JSON history."""
     if not change_sets:
         return 0
+    from vector_lake import ledger_retention
+
     conn = get_connection()
     now = _utc_now()
     added = 0
@@ -2752,9 +2806,10 @@ def record_prepared_change_sets(change_sets: list[dict]) -> int:
             )
             if not reserved.rowcount:
                 continue
+            stored_cs, _ = ledger_retention.compact_change_set_payload(change_set)
             conn.execute(
                 "INSERT INTO change_sets (change_set_id, data_json, updated_at) VALUES (?, ?, ?)",
-                (change_set["change_set_id"], json.dumps(change_set, ensure_ascii=False), now),
+                (change_set["change_set_id"], json.dumps(stored_cs, ensure_ascii=False), now),
             )
             added += 1
     return added
@@ -2922,14 +2977,27 @@ def _validate_claim_relation_delta(proposed_claims: list[dict], old_claim_ids: s
 
     removed = old_claim_ids - proposed_id_set
     if removed:
+        removed_json = _json_id_list(removed)
+        old_json = _json_id_list(old_claim_ids)
+        use_links = _has_relation_links(conn)
         for field in CLAIM_RELATION_FIELDS:
-            rows = conn.execute(
-                "SELECT DISTINCT c.claim_id, c.f_page_key FROM claims c, "
-                f"json_each(c.data_json, '$.{field}') r "
-                "WHERE r.value IN (SELECT value FROM json_each(?)) "
-                "AND c.claim_id NOT IN (SELECT value FROM json_each(?))",
-                (_json_id_list(removed), _json_id_list(old_claim_ids)),
-            )
+            if use_links:
+                rows = conn.execute(
+                    "SELECT DISTINCT c.claim_id, c.f_page_key FROM claim_relation_links l "
+                    "JOIN claims c ON c.claim_id = l.source_id "
+                    "WHERE l.relation = ? "
+                    "AND l.target_id IN (SELECT value FROM json_each(?)) "
+                    "AND l.source_id NOT IN (SELECT value FROM json_each(?))",
+                    (field, removed_json, old_json),
+                )
+            else:
+                rows = conn.execute(
+                    "SELECT DISTINCT c.claim_id, c.f_page_key FROM claims c, "
+                    f"json_each(c.data_json, '$.{field}') r "
+                    "WHERE r.value IN (SELECT value FROM json_each(?)) "
+                    "AND c.claim_id NOT IN (SELECT value FROM json_each(?))",
+                    (removed_json, old_json),
+                )
             for row in rows:
                 raise ValueError(
                     f"Updating claims would orphan {field} from {row['claim_id']}; "
@@ -3120,9 +3188,12 @@ def publish_change_sets(limit: int | None = None) -> dict:
         change_set["status"] = "published"
         change_set["published_at"] = _utc_now()
         
+        from vector_lake import ledger_retention
+
+        stored_cs, _ = ledger_retention.compact_change_set_payload(change_set)
         with transaction():
             conn.execute("UPDATE change_sets SET data_json = ?, updated_at = ? WHERE change_set_id = ?", 
-                         (json.dumps(change_set, ensure_ascii=False), _utc_now(), change_set["change_set_id"]))
+                         (json.dumps(stored_cs, ensure_ascii=False), _utc_now(), change_set["change_set_id"]))
             
         published += 1
         published_ids.append(change_set["change_set_id"])

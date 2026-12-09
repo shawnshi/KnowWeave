@@ -98,6 +98,7 @@ fn vector_lake_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // 模块 10: Page/FTS 内存倒排 BM25 引擎
     m.add_class::<page_engine::PageRamIndex>()?;
+    m.add_class::<page_engine::PageRamIndexBuilder>()?;
 
     Ok(())
 }

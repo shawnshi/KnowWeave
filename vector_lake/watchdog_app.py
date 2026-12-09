@@ -388,13 +388,20 @@ def process_mutation_outbox_batch(limit: int = 50, max_attempts: int = 3, backof
                         for row in current:
                             failed(row, exc)
                     else:
-                        for row in current:
-                            try:
-                                db_store.complete_mutation_outbox(row["id"], claim=row)
-                                stats["completed"] += 1
-                                settled.add(row["id"])
-                            except db_store.MutationClaimLost as exc:
-                                lost(row, exc)
+                        try:
+                            db_store.complete_mutation_outbox_batch(
+                                [(row["id"], row) for row in current]
+                            )
+                            stats["completed"] += len(current)
+                            settled.update(row["id"] for row in current)
+                        except db_store.MutationClaimLost:
+                            for row in current:
+                                try:
+                                    db_store.complete_mutation_outbox(row["id"], claim=row)
+                                    stats["completed"] += 1
+                                    settled.add(row["id"])
+                                except db_store.MutationClaimLost as exc:
+                                    lost(row, exc)
         except Exception as exc:
             # Isolate individual rows if batch lock setup failed (e.g., colliding aliases or invalid filename)
             for row in ready:
@@ -592,10 +599,13 @@ def index_worker_loop():
     max_failures = 5
     backoff_base = 2
     idle_streak = 0
+    loop_iterations = 0
     last_idle_status_write = 0.0
     last_manual_edit_error = ""
 
     while True:
+        loop_iterations += 1
+        had_error = False
         try:
             # Independent of Markdown's cooldown and failures; cleanup below owns the connection.
             try:
@@ -700,20 +710,20 @@ def index_worker_loop():
             consecutive_failures = 0
 
         except Exception as exc:
+            had_error = True
             consecutive_failures += 1
             log.error(f"Outbox worker error: {exc}")
             write_status("error", 0, index_queue.qsize(), "Outbox consumer exception", str(exc), component="outbox")
             time.sleep(min(backoff_base ** consecutive_failures, 60))
         finally:
-            # Closing the connection is housekeeping, not a reason to end the loop: this used
-            # to sit after ``except``, so an error while closing escaped and killed the outbox
-            # consumer for the life of the process.
-            try:
-                from vector_lake.db_store import close_connection
+            # Keep the connection warm across idle 1-3 s ticks; recycle on error or every ~300 ticks.
+            if had_error or loop_iterations % 300 == 0:
+                try:
+                    from vector_lake.db_store import close_connection
 
-                close_connection()
-            except Exception as exc:  # noqa: BLE001 - the loop must survive its own cleanup
-                log.warning("Outbox consumer could not close its connection: %s: %s", type(exc).__name__, exc)
+                    close_connection()
+                except Exception as exc:  # noqa: BLE001 - the loop must survive its own cleanup
+                    log.warning("Outbox consumer could not close its connection: %s: %s", type(exc).__name__, exc)
 
 
 # Hours of the day at which the autonomous lint (and the only periodic
@@ -1075,9 +1085,28 @@ def _start_watchdog_locked():
                 # Liveness of every loop, then the heartbeat itself.  This is what makes a
                 # dead thread observable: the aggregate timestamp stays fresh either way, so
                 # the *threads* component is the only place the death can show up.
+                from vector_lake.watchdog_status import write_status_batch
+
                 state, message = thread_supervision.describe(thread_supervision.supervise_once())
-                write_status(state, 0, index_queue.qsize(), message, "", component="threads")
-                write_status("idle", 0, index_queue.qsize(), "Watchdog heartbeat", "", component="watchdog")
+                qsize = index_queue.qsize()
+                write_status_batch([
+                    {
+                        "state": state,
+                        "task_queue_size": 0,
+                        "index_queue_size": qsize,
+                        "current_action": message,
+                        "last_error": "",
+                        "component": "threads",
+                    },
+                    {
+                        "state": "idle",
+                        "task_queue_size": 0,
+                        "index_queue_size": qsize,
+                        "current_action": "Watchdog heartbeat",
+                        "last_error": "",
+                        "component": "watchdog",
+                    },
+                ])
                 last_heartbeat = now
             time.sleep(1)
     except KeyboardInterrupt:

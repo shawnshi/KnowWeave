@@ -13,6 +13,7 @@ from typing import Any
 # imported (its settings are read at import time) and stays overridable from the
 # environment.
 os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
+os.environ.setdefault("VECTOR_LAKE_SEARCH_LEDGER_ASYNC", "1")
 
 from fastmcp import FastMCP
 
@@ -20,9 +21,8 @@ SERVER_API = "FastMCP"
 
 # Global lock against stdout pollution
 logging.basicConfig(stream=sys.stderr, level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', force=True)
-from vector_lake import tools, tool_memory
+from vector_lake import tools
 from vector_lake.mcp_skills import build_skills_provider
-from vector_lake.tool_timeline import search_timeline_events
 
 _skills_provider, _skills_snapshot = build_skills_provider(update_global_snapshot=True)
 mcp = FastMCP(
@@ -106,6 +106,8 @@ def search_timeline(entity_name: str = "", action: str = "", limit: int = 10) ->
             the claim's structured field or from its ``[date] [Tag]`` prefix. Leave empty for all.
         limit: Number of events to return (default 10).
     """
+    from vector_lake.tool_timeline import search_timeline_events
+
     clamped_limit = max(1, min(int(limit), 100))
     return search_timeline_events(
         entity_name=entity_name if entity_name else None,
@@ -299,6 +301,8 @@ def update_operational_memory(memory_type: str, payload_file: str = "", content:
             text_content = _read_payload(payload_file)
         except Exception as e:
             return str(e)
+    from vector_lake import tool_memory
+
     return tool_memory.update_operational_memory(memory_type, text_content)
 
 @mcp.tool()

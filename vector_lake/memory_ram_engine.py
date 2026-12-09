@@ -27,7 +27,9 @@ log = logging.getLogger("vector-lake-memory-ram")
 
 DEFAULT_MEMORY_RAM_MAX_BYTES = 160 * 1024 * 1024  # 160 MiB
 LONG_TERM_CACHE_LIMIT = 512
+LONG_TERM_CACHE_MAX_BYTES = 16 * 1024 * 1024
 PAYLOAD_CACHE_LIMIT = 4096
+PAYLOAD_CACHE_MAX_BYTES = 16 * 1024 * 1024
 MAX_CONNECTION_BINDINGS = 8
 GRAM_FETCH_BATCH = 10_000
 DOC_FETCH_BATCH = 4_000
@@ -47,6 +49,13 @@ class _RamSnapshot:
     index: object
     long_term_cache: OrderedDict[str, list[tuple[int, int]]]
     payload_cache: OrderedDict[str, tuple[dict, int]]
+    om_rev: int | None = None
+    long_term_cache_bytes: int = 0
+    payload_cache_bytes: int = 0
+
+
+def _long_term_entry_bytes(term: str, postings: list[tuple[int, int]]) -> int:
+    return len(term) + len(postings) * 16 + 64
 
 
 def _memory_ram_snapshot_path() -> Path | None:
@@ -284,9 +293,11 @@ def _acquire_snapshot(conn: sqlite3.Connection, *, allow_read_tx: bool = False):
             _BINDINGS.clear()
             _PID = os.getpid()
 
+        from vector_lake import db_store
         dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
         tc = int(conn.total_changes)
         sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        om_rev = db_store.get_cache_revision(conn, "operational_memory")
         snap = _SNAPSHOT
         if snap is not None and snap.db_identity == db_id and snap.purpose_key == purpose_key:
             bound = _BINDINGS.get(conn)
@@ -302,7 +313,11 @@ def _acquire_snapshot(conn: sqlite3.Connection, *, allow_read_tx: bool = False):
                 return None, purpose_boost
             om_foot = _om_footprint(conn)
             if snap.stamp[3] == (gram_stamp, om_foot):
-                if (dv, tc, sv) != (snap.stamp[0], snap.stamp[1], snap.stamp[2]):
+                if om_rev is not None:
+                    if snap.om_rev != om_rev:
+                        snap.payload_cache.clear()
+                        snap.om_rev = om_rev
+                elif (dv, tc, sv) != (snap.stamp[0], snap.stamp[1], snap.stamp[2]):
                     snap.payload_cache.clear()
                 _BINDINGS[conn] = (dv, tc, sv, snap.stamp[3])
                 _BINDINGS.move_to_end(conn)
@@ -310,10 +325,13 @@ def _acquire_snapshot(conn: sqlite3.Connection, *, allow_read_tx: bool = False):
                     _BINDINGS.popitem(last=False)
                 return snap, purpose_boost
 
+        # Drop old resident snapshot before loading/rebuilding replacement to avoid 2x RAM spike.
+        _SNAPSHOT = None
+        snap = None
+        _BINDINGS.clear()
+
         gram_stamp = _gram_state_stamp(conn)
         if gram_stamp is None:
-            _SNAPSHOT = None
-            _BINDINGS.clear()
             return None, purpose_boost
         om_foot = _om_footprint(conn)
         snap_path = _memory_ram_snapshot_path()
@@ -328,15 +346,16 @@ def _acquire_snapshot(conn: sqlite3.Connection, *, allow_read_tx: bool = False):
                     index=loaded_idx,
                     long_term_cache=OrderedDict(),
                     payload_cache=OrderedDict(),
+                    om_rev=om_rev,
                 )
                 _SNAPSHOT = loaded_snap
-                _BINDINGS.clear()
                 _BINDINGS[conn] = (dv, tc, sv, loaded_snap.stamp[3])
                 return loaded_snap, purpose_boost
 
         built = _build_snapshot(conn, core, db_id, max_bytes, purpose_key, purpose_keywords)
+        if built is not None:
+            built.om_rev = om_rev
         _SNAPSHOT = built
-        _BINDINGS.clear()
         if built is not None:
             _BINDINGS[conn] = (built.stamp[0], built.stamp[1], built.stamp[2], built.stamp[3])
             if snap_path is not None and hasattr(built.index, "save_snapshot"):
@@ -411,10 +430,23 @@ def _resolve_long_term_postings(
 
     with _LOCK:
         for term, postings in newly_resolved.items():
+            entry_bytes = _long_term_entry_bytes(term, postings)
+            if entry_bytes > LONG_TERM_CACHE_MAX_BYTES:
+                continue
+            prev = snap.long_term_cache.get(term)
+            if prev is not None:
+                snap.long_term_cache_bytes -= _long_term_entry_bytes(term, prev)
             snap.long_term_cache[term] = postings
+            snap.long_term_cache_bytes += entry_bytes
             snap.long_term_cache.move_to_end(term)
-            while len(snap.long_term_cache) > LONG_TERM_CACHE_LIMIT:
-                snap.long_term_cache.popitem(last=False)
+            while (
+                len(snap.long_term_cache) > LONG_TERM_CACHE_LIMIT
+                or snap.long_term_cache_bytes > LONG_TERM_CACHE_MAX_BYTES
+            ):
+                ev_term, ev_postings = snap.long_term_cache.popitem(last=False)
+                snap.long_term_cache_bytes = max(
+                    0, snap.long_term_cache_bytes - _long_term_entry_bytes(ev_term, ev_postings)
+                )
     return result
 
 
@@ -468,10 +500,21 @@ def _fetch_payloads_by_memory_id(
     if cache is not None and fetched:
         with _LOCK:
             for mid, entry in fetched.items():
+                entry_bytes = int(entry[1])
+                if entry_bytes > PAYLOAD_CACHE_MAX_BYTES:
+                    continue
+                prev = cache.get(mid)
+                if prev is not None:
+                    snap.payload_cache_bytes -= int(prev[1])
                 cache[mid] = entry
+                snap.payload_cache_bytes += entry_bytes
                 cache.move_to_end(mid)
-            while len(cache) > PAYLOAD_CACHE_LIMIT:
-                cache.popitem(last=False)
+            while (
+                len(cache) > PAYLOAD_CACHE_LIMIT
+                or snap.payload_cache_bytes > PAYLOAD_CACHE_MAX_BYTES
+            ):
+                _, evicted = cache.popitem(last=False)
+                snap.payload_cache_bytes = max(0, snap.payload_cache_bytes - int(evicted[1]))
     return by_id
 
 

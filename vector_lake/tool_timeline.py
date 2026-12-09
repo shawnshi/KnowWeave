@@ -476,140 +476,163 @@ def _build_timeline_ram_index(
 def _timeline_projection_health() -> dict:
     """Verify identities and payloads in one read generation, never cache an uncommitted write."""
     global _PARITY_CACHE
+    from vector_lake.db_store import get_cache_revision
+
     conn = get_connection()
     if not conn.in_transaction:
         with read_snapshot():
             return _timeline_projection_health()
     readonly = bool(conn.execute("PRAGMA query_only").fetchone()[0])
     generation = (conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes)
+    tl_rev = get_cache_revision(conn, "timeline")
+    fp_unpatched = (
+        getattr(_timeline_claims_fingerprint, "__module__", None) == __name__
+        and getattr(_timeline_claims_fingerprint, "__qualname__", None) == "_timeline_claims_fingerprint"
+    )
     with _CACHE_LOCK:
         cached = dict(_PARITY_CACHE)
-    if readonly and cached.get("connection") is conn and cached.get("generation") == generation:
-        return cached["health"]
-    fingerprint = _timeline_claims_fingerprint(conn)
-    if readonly and cached.get("fingerprint") == fingerprint and cached.get("health") is not None:
-        health = cached["health"]
-    else:
-        core, _ = load_native_core()
-        native_health = None
-        fp_unpatched = (
-            getattr(_timeline_claims_fingerprint, "__module__", None) == __name__
-            and getattr(_timeline_claims_fingerprint, "__qualname__", None) == "_timeline_claims_fingerprint"
-        )
-        if readonly and fp_unpatched and core is not None and hasattr(core, "TimelineRamIndex"):
-            snap_stamp = f"{fingerprint}|v2"
-            snap_bytes = snap_stamp.encode("utf-8")
-            with _CACHE_LOCK:
-                if _TIMELINE_RAM_CACHE.get("stamp") == snap_stamp and _TIMELINE_RAM_CACHE.get("index") is not None:
-                    cached_idx = _TIMELINE_RAM_CACHE["index"]
-                    if hasattr(cached_idx, "len") and hasattr(cached_idx, "has_coarse"):
-                        n = cached_idx.len()
-                        if n > 0:
-                            native_health = {
-                                "parity": {"canonical": n, "projection": n, "missing": 0, "extra": 0},
-                                "payload_mismatches": 0,
-                                "coarse": bool(cached_idx.has_coarse()),
-                            }
-            if native_health is None:
-                snap_path = _timeline_ram_snapshot_path()
-                if snap_path is not None and hasattr(core.TimelineRamIndex, "load_snapshot"):
-                    loaded = core.TimelineRamIndex.load_snapshot(str(snap_path), snap_bytes)
-                    if loaded is not None and hasattr(loaded, "len") and hasattr(loaded, "has_coarse"):
-                        n = loaded.len()
-                        if n > 0:
-                            with _CACHE_LOCK:
-                                _TIMELINE_RAM_CACHE["stamp"] = snap_stamp
-                                _TIMELINE_RAM_CACHE["index"] = loaded
-                            native_health = {
-                                "parity": {"canonical": n, "projection": n, "missing": 0, "extra": 0},
-                                "payload_mismatches": 0,
-                                "coarse": bool(loaded.has_coarse()),
-                            }
+    if readonly and cached.get("connection") is conn:
+        if cached.get("generation") == generation:
+            return cached["health"]
+        if (
+            fp_unpatched
+            and tl_rev is not None
+            and cached.get("timeline_rev") == tl_rev
+            and cached.get("health") is not None
+        ):
+            return cached["health"]
+    try:
+        fingerprint = _timeline_claims_fingerprint(conn)
+        if readonly and cached.get("fingerprint") == fingerprint and cached.get("health") is not None:
+            health = cached["health"]
+        else:
+            core, _ = load_native_core()
+            native_health = None
+            if readonly and fp_unpatched and core is not None and hasattr(core, "TimelineRamIndex"):
+                snap_stamp = f"{fingerprint}|v2"
+                snap_bytes = snap_stamp.encode("utf-8")
+                with _CACHE_LOCK:
+                    if _TIMELINE_RAM_CACHE.get("stamp") == snap_stamp and _TIMELINE_RAM_CACHE.get("index") is not None:
+                        cached_idx = _TIMELINE_RAM_CACHE["index"]
+                        if hasattr(cached_idx, "len") and hasattr(cached_idx, "has_coarse"):
+                            n = cached_idx.len()
+                            if n > 0:
+                                native_health = {
+                                    "parity": {"canonical": n, "projection": n, "missing": 0, "extra": 0},
+                                    "payload_mismatches": 0,
+                                    "coarse": bool(cached_idx.has_coarse()),
+                                }
+                if native_health is None:
+                    snap_path = _timeline_ram_snapshot_path()
+                    if snap_path is not None and hasattr(core.TimelineRamIndex, "load_snapshot"):
+                        loaded = core.TimelineRamIndex.load_snapshot(str(snap_path), snap_bytes)
+                        if loaded is not None and hasattr(loaded, "len") and hasattr(loaded, "has_coarse"):
+                            n = loaded.len()
+                            if n > 0:
+                                with _CACHE_LOCK:
+                                    _TIMELINE_RAM_CACHE["stamp"] = snap_stamp
+                                    _TIMELINE_RAM_CACHE["index"] = loaded
+                                native_health = {
+                                    "parity": {"canonical": n, "projection": n, "missing": 0, "extra": 0},
+                                    "payload_mismatches": 0,
+                                    "coarse": bool(loaded.has_coarse()),
+                                }
 
-        if native_health is None and core is not None and hasattr(core, "fast_timeline_parity"):
-            prefetched_events = None
-            prefetched_entities = None
-            with _CACHE_LOCK:
-                if _FP_PREFETCH_CACHE.get("key") == (id(conn), generation, fingerprint):
-                    prefetched_events = _FP_PREFETCH_CACHE.get("event_rows")
-                    prefetched_entities = _FP_PREFETCH_CACHE.get("entity_rows")
-            if prefetched_events is not None:
-                event_rows = prefetched_events
+            if native_health is None and core is not None and hasattr(core, "fast_timeline_parity"):
+                prefetched_events = None
+                prefetched_entities = None
+                with _CACHE_LOCK:
+                    if _FP_PREFETCH_CACHE.get("key") == (id(conn), generation, fingerprint):
+                        prefetched_events = _FP_PREFETCH_CACHE.get("event_rows")
+                        prefetched_entities = _FP_PREFETCH_CACHE.get("entity_rows")
+                if prefetched_events is not None:
+                    event_rows = prefetched_events
+                else:
+                    columns = ", ".join(_PAYLOAD_FIELDS)
+                    event_rows = [
+                        (str(r[0]), r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9])
+                        for r in conn.execute(f"SELECT id, {columns} FROM timeline_events")
+                    ]
+                claim_rows = [
+                    (str(r[0]), None if r[1] is None else str(r[1]), str(r[2] or "{}"))
+                    for r in conn.execute(
+                        "SELECT claim_id, claim_text, data_json FROM claims WHERE f_claim_type = 'timeline-event'"
+                    )
+                ]
+                if prefetched_entities is not None:
+                    entity_titles = {str(eid): str(cname or eid) for eid, cname in prefetched_entities}
+                else:
+                    entity_titles = {
+                        str(r[0]): str(r[1] or r[0])
+                        for r in conn.execute("SELECT entity_id, canonical_name FROM entities")
+                    }
+                parity_tuple = core.fast_timeline_parity(claim_rows, event_rows, entity_titles)
+                if parity_tuple is not None:
+                    canonical_n, projection_n, missing_n, extra_n, mismatches, coarse = parity_tuple
+                    native_health = {
+                        "parity": {
+                            "canonical": canonical_n,
+                            "projection": projection_n,
+                            "missing": missing_n,
+                            "extra": extra_n,
+                        },
+                        "payload_mismatches": mismatches,
+                        "coarse": coarse,
+                    }
+                    if readonly and projection_n and not missing_n and not extra_n and not mismatches:
+                        _build_timeline_ram_index(conn, fingerprint, bool(coarse), pre_fetched_events=event_rows)
+
+            if native_health is not None:
+                health = native_health
             else:
                 columns = ", ".join(_PAYLOAD_FIELDS)
-                event_rows = [
-                    (str(r[0]), r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9])
+                actual_map = {
+                    str(r["id"]): r
                     for r in conn.execute(f"SELECT id, {columns} FROM timeline_events")
-                ]
-            claim_rows = [
-                (str(r[0]), None if r[1] is None else str(r[1]), str(r[2] or "{}"))
-                for r in conn.execute(
-                    "SELECT claim_id, claim_text, data_json FROM claims WHERE f_claim_type = 'timeline-event'"
-                )
-            ]
-            if prefetched_entities is not None:
-                entity_titles = {str(eid): str(cname or eid) for eid, cname in prefetched_entities}
-            else:
-                entity_titles = {
-                    str(r[0]): str(r[1] or r[0])
-                    for r in conn.execute("SELECT entity_id, canonical_name FROM entities")
                 }
-            parity_tuple = core.fast_timeline_parity(claim_rows, event_rows, entity_titles)
-            if parity_tuple is not None:
-                canonical_n, projection_n, missing_n, extra_n, mismatches, coarse = parity_tuple
-                native_health = {
-                    "parity": {
-                        "canonical": canonical_n,
-                        "projection": projection_n,
-                        "missing": missing_n,
-                        "extra": extra_n,
-                    },
+                actual_ids = set(actual_map.keys())
+                rows = conn.execute(
+                    "SELECT claim_id, claim_text, data_json, updated_at FROM claims WHERE f_claim_type = 'timeline-event'"
+                ).fetchall()
+                subject_lists = []
+                subject_ids: set[str] = set()
+                for row in rows:
+                    subjects = _claim_subject_ids(json.loads(row["data_json"]))
+                    subject_lists.append(subjects)
+                    subject_ids.update(subjects)
+                entity_titles = _entity_title_map(subject_ids) if subject_ids else {}
+                expected_ids = set()
+                mismatches = coarse = 0
+                for row, subjects in zip(rows, subject_lists):
+                    event = _event_from_claim_row(row, {key: entity_titles.get(key, key) for key in subjects})
+                    expected_ids.add(event["id"])
+                    actual = actual_map.get(event["id"])
+                    mismatches += bool(actual and any(actual[field] != event[field] for field in _PAYLOAD_FIELDS))
+                    coarse += event["event_date"] is not None and event["event_date_source"] == DATE_SOURCE_COARSE
+                health = {
+                    "parity": {"canonical": len(expected_ids), "projection": len(actual_ids),
+                               "missing": len(expected_ids - actual_ids), "extra": len(actual_ids - expected_ids)},
                     "payload_mismatches": mismatches,
                     "coarse": coarse,
                 }
-                if readonly and projection_n and not missing_n and not extra_n and not mismatches:
-                    _build_timeline_ram_index(conn, fingerprint, bool(coarse), pre_fetched_events=event_rows)
-
-        if native_health is not None:
-            health = native_health
-        else:
-            columns = ", ".join(_PAYLOAD_FIELDS)
-            actual_map = {
-                str(r["id"]): r
-                for r in conn.execute(f"SELECT id, {columns} FROM timeline_events")
-            }
-            actual_ids = set(actual_map.keys())
-            rows = conn.execute(
-                "SELECT claim_id, claim_text, data_json, updated_at FROM claims WHERE f_claim_type = 'timeline-event'"
-            ).fetchall()
-            subject_lists = []
-            subject_ids: set[str] = set()
-            for row in rows:
-                subjects = _claim_subject_ids(json.loads(row["data_json"]))
-                subject_lists.append(subjects)
-                subject_ids.update(subjects)
-            entity_titles = _entity_title_map(subject_ids) if subject_ids else {}
-            expected_ids = set()
-            mismatches = coarse = 0
-            for row, subjects in zip(rows, subject_lists):
-                event = _event_from_claim_row(row, {key: entity_titles.get(key, key) for key in subjects})
-                expected_ids.add(event["id"])
-                actual = actual_map.get(event["id"])
-                mismatches += bool(actual and any(actual[field] != event[field] for field in _PAYLOAD_FIELDS))
-                coarse += event["event_date"] is not None and event["event_date_source"] == DATE_SOURCE_COARSE
-            health = {
-                "parity": {"canonical": len(expected_ids), "projection": len(actual_ids),
-                           "missing": len(expected_ids - actual_ids), "extra": len(actual_ids - expected_ids)},
-                "payload_mismatches": mismatches,
-                "coarse": coarse,
-            }
-    if readonly:
-        # Connection-local data_version is not portable across connections/processes.
-        # Only a full content digest may carry a proof across generations; no disk proof is trusted.
+        if readonly:
+            # Connection-local data_version is not portable across connections/processes.
+            # Only a full content digest may carry a proof across generations; no disk proof is trusted.
+            with _CACHE_LOCK:
+                _PARITY_CACHE = {
+                    "connection": conn,
+                    "generation": generation,
+                    "timeline_rev": tl_rev,
+                    "fingerprint": fingerprint,
+                    "health": health,
+                    "result": dict(health["parity"]),
+                }
+        return health
+    finally:
         with _CACHE_LOCK:
-            _PARITY_CACHE = {"connection": conn, "generation": generation, "fingerprint": fingerprint,
-                             "health": health, "result": dict(health["parity"])}
-    return health
+            _FP_PREFETCH_CACHE["key"] = None
+            _FP_PREFETCH_CACHE["event_rows"] = None
+            _FP_PREFETCH_CACHE["entity_rows"] = None
 
 
 def rebuild_timeline_events_from_claims(dry_run: bool = True, limit: int | None = None) -> str:

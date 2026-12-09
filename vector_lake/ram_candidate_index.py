@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import hashlib
 import importlib
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -61,12 +62,8 @@ class Lease:
             self._released = True
             self._slots.release()
 
-    def shortlist(self, query_blob: bytes, k: int) -> list[str]:
-        """Full scan; deterministic (squared L2, page_key) prefixes.
-
-        Dot-product cancellation is rechecked by direct L2 in bounded blocks.
-        These distances are selection-only: callers must use the old SQL rerank.
-        """
+    def _rank_candidates(self, query_blob: bytes, k: int):
+        """Full scan returning deterministic ``(ordered_indices, squared_l2_scores)``."""
         if self._released:
             raise RuntimeError("RAM candidate lease has already been released")
         np = self.numpy
@@ -76,7 +73,7 @@ class Lease:
         if len(query) != dimension or not np.isfinite(query).all():
             raise ValueError("RAM query must be finite and match the stored dimension")
         if not len(matrix):
-            return []
+            return (), None
         query_norm = float(np.einsum("i,i->", query, query, dtype=np.float64))
         dots = np.einsum("ij,j->i", matrix, query, optimize=False)
         scores = self.snapshot.norms + query_norm - 2.0 * dots.astype(np.float64)
@@ -105,7 +102,28 @@ class Lease:
         # Rows/keys were loaded in page_key order; do not argpartition arbitrary ties.
         chosen = np.concatenate((lower, ties[: take - len(lower)]))
         ordered = chosen[np.lexsort((chosen, scores[chosen]))]
+        return ordered, scores
+
+    def shortlist(self, query_blob: bytes, k: int) -> list[str]:
+        """Full scan; deterministic (squared L2, page_key) prefixes.
+
+        Dot-product cancellation is rechecked by direct L2 in bounded blocks.
+        These distances are selection-only: callers must use the old SQL rerank.
+        """
+        ordered, scores = self._rank_candidates(query_blob, k)
+        if scores is None:
+            return []
         return [self.snapshot.keys[int(index)] for index in ordered]
+
+    def shortlist_with_scores(self, query_blob: bytes, k: int) -> list[tuple[str, float]]:
+        """Full scan returning ``[(page_key, l2_distance)]`` without SQL rerank."""
+        ordered, scores = self._rank_candidates(query_blob, k)
+        if scores is None:
+            return []
+        return [
+            (self.snapshot.keys[int(index)], float(math.sqrt(max(0.0, float(scores[int(index)])))))
+            for index in ordered
+        ]
 
 
 def _numpy():

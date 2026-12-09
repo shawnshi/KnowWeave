@@ -1173,6 +1173,7 @@ def _name_entry_candidates(query, catalog, domain, cluster, include_history, fil
         rows = reader()
         close_rows = rows.close
     matches = {}
+    candidate_keys: list[str] = []
     try:
         for key, node in rows:
             runtime.checkpoint()
@@ -1180,14 +1181,19 @@ def _name_entry_candidates(query, catalog, domain, cluster, include_history, fil
                 continue
             if not _complete_name_mentions(query, key, node):
                 continue
-            full = catalog.nodes_by_key([key]).get(key)
+            candidate_keys.append(key)
+    finally:
+        close_rows()
+    if candidate_keys:
+        depth_limit = _candidate_depth()
+        full_map = catalog.nodes_by_key(candidate_keys)
+        for key in candidate_keys:
+            full = full_map.get(key)
             if full is None or not _passes_filters(full, domain, cluster, include_history, filter_expr):
                 continue
             matches[key] = full
-            if len(matches) >= _candidate_depth():
+            if len(matches) >= depth_limit:
                 break
-    finally:
-        close_rows()
     return matches
 
 
@@ -1217,7 +1223,7 @@ def _rerank_tokens_uncached(text: str, backend: str) -> tuple[str, ...]:
     return tuple(token.lower() for token in _tokenizer.tokenize_joined(text).split())
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=2048)
 def _rerank_tokens_cached(text: str, backend: str, tokenizer_identity, expansion_profile) -> tuple[str, ...]:
     return _rerank_tokens_uncached(text, backend)
 
@@ -1959,9 +1965,15 @@ def _search_scored_pages(
                         # index does once (27.9 ms) per graph generation.
                         from vector_lake import page_index_projection as _pip
 
-                        sorted_ppr = vector_lake_core.prepared_personalized_pagerank(
-                            _ppr_index(adj, _pip.adjacency_generation()), list(seed_keys), 0.85, 2
-                        )
+                        ppr_idx = _ppr_index(adj, _pip.adjacency_generation())
+                        try:
+                            sorted_ppr = vector_lake_core.prepared_personalized_pagerank(
+                                ppr_idx, list(seed_keys), 0.85, 2, positive_only=True
+                            )
+                        except TypeError:
+                            sorted_ppr = vector_lake_core.prepared_personalized_pagerank(
+                                ppr_idx, list(seed_keys), 0.85, 2
+                            )
                     else:
                         sorted_ppr = vector_lake_core.fast_personalized_pagerank(dict(adj), list(seed_keys), 0.85, 2)
                     used_native_ppr = True
@@ -2317,13 +2329,14 @@ def search_vector_lake(query: str, top_k: int = 5, as_xml: bool = False, domain:
     state = runtime.current()
     if state is not None:
         state.emitted_keys = set()
+    wiki_root = Path(wiki_dir).resolve()
     for index, (score, node) in enumerate(final_scored):
         filepath = os.path.join(wiki_dir, f"{node['_key']}.md")
         snippet = ""
         locator = "summary"
         if os.path.exists(filepath):
             try:
-                content = runtime.read_source(Path(filepath), root=Path(wiki_dir))
+                content = runtime.read_source(Path(filepath), root=wiki_root)
                 snippet, locator, source_note = _evidence_for_node(content, query, node)
                 if source_note:
                     page_notes.append(f"{node['_key']}.md: {source_note}")
@@ -2492,6 +2505,7 @@ def assemble_context(
     state = runtime.current()
     if state is not None:
         state.emitted_keys = set()
+    wiki_root = Path(wiki_dir).resolve()
     for score, node in scored_pages:
         if wiki_used >= wiki_budget:
             break
@@ -2505,7 +2519,7 @@ def assemble_context(
             page_notes.append(f'{key}.md: request deadline exhausted; retained metadata summary only, no new source read')
         else:
             try:
-                content = runtime.read_source(Path(filepath), root=Path(wiki_dir))
+                content = runtime.read_source(Path(filepath), root=wiki_root)
                 snippet, locator, source_note = _evidence_for_node(content, query, node)
                 if source_note:
                     page_notes.append(f'{key}.md: {source_note}')

@@ -245,6 +245,7 @@ def load_config(*, repo_root: Path | None = None) -> dict:
     A missing ``config.json`` is a supported state.  An unreadable or malformed
     file raises, because ignoring it would drop the exclusion list.
     """
+    import copy
     import json
 
     config = {
@@ -256,6 +257,12 @@ def load_config(*, repo_root: Path | None = None) -> dict:
     if not config_path.exists():
         return config
     try:
+        st = config_path.stat()
+        cache_key = ("config", str(config_path))
+        stamp = (st.st_mtime_ns, st.st_size)
+        cached = _CONFIG_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return copy.deepcopy(cached[1])
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise RuntimeError(
@@ -267,6 +274,7 @@ def load_config(*, repo_root: Path | None = None) -> dict:
     from vector_lake.ingest_backend import validate_ingest_config
     validate_ingest_config(raw)
     config.update(raw)
+    _CONFIG_CACHE[cache_key] = (stamp, copy.deepcopy(config))
     return config
 
 

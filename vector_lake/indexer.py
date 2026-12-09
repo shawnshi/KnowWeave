@@ -43,6 +43,17 @@ from vector_lake.schema_validator import validate_schema, SchemaViolationExcepti
 from vector_lake.native_core import load_native_core
 
 vector_lake_core, _CORE_LOAD_ERROR = load_native_core()
+_LAST_CLAIM_TOPOLOGY_WRITE: dict[str, float] = {}
+
+
+def _claim_topology_min_interval_seconds() -> float:
+    raw = os.environ.get("VECTOR_LAKE_CLAIM_TOPOLOGY_MIN_INTERVAL_SECONDS")
+    if raw is None or not str(raw).strip():
+        return 60.0
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except ValueError:
+        return 60.0
 HAVE_CORE = vector_lake_core is not None
 
 # Community detection moved to Leiden (igraph + leidenalg) and lives in
@@ -340,7 +351,7 @@ def _write_json_stage(stage_path: str, data: dict):
         flush_durable(handle)
 
 
-def _refresh_page_projection(index_data: dict) -> None:
+def _refresh_page_projection(index_data: dict, node_keys=None) -> None:
     """Bring the read projection in step with the ``index.json`` just written.
 
     Done by the writer, not lazily on read: the ingest path rewrites
@@ -355,7 +366,7 @@ def _refresh_page_projection(index_data: dict) -> None:
     from vector_lake import page_index_projection
 
     try:
-        page_index_projection.refresh_page_index_projection(index_data)
+        page_index_projection.refresh_page_index_projection(index_data, node_keys=node_keys)
         page_index_projection.clear_projection_stale()
     except Exception as exc:  # noqa: BLE001 - the file stays sovereign; reads self-heal
         # Do not swallow this silently: the next reader inherits the rebuild, and
@@ -369,12 +380,12 @@ def _refresh_page_projection(index_data: dict) -> None:
             log.warning("Could not record projection staleness: %s", marker_exc)
 
 
-def _write_index(output_path: str, index_data: dict):
+def _write_index(output_path: str, index_data: dict, node_keys=None):
     removed = _strip_legacy_embedded_payloads(index_data)
     if removed:
         log.info(f"Stripped legacy embedded payloads before writing index: {', '.join(removed)}")
     _write_json_payload(output_path, index_data)
-    _refresh_page_projection(index_data)
+    _refresh_page_projection(index_data, node_keys=node_keys)
 
 
 def _write_claim_graph(output_path: str, claim_graph_data: dict):
@@ -1439,10 +1450,16 @@ def update_index_items(filenames: list[str]):
                 # Do not recompute heavy debt metrics on partial update
                 index_data["governance_metrics"] = (index_data.get("governance_metrics") or {})
                 index_data["schema_version"] = "8.0"
-                # Independent canonical writers may commit while planning holds only
-                # the index lock. Read all graph collections from one WAL generation.
-                with db_store.read_snapshot():
-                    claim_graph = governance_store.build_claim_graph_projection()
+                claim_graph = None
+                claim_graph_path = str(get_claim_graph_path())
+                min_interval = _claim_topology_min_interval_seconds()
+                now_mono = time.monotonic()
+                last_write = _LAST_CLAIM_TOPOLOGY_WRITE.get(claim_graph_path, 0.0)
+                if not os.path.exists(claim_graph_path) or (now_mono - last_write) >= min_interval:
+                    # Independent canonical writers may commit while planning holds only
+                    # the index lock. Read all graph collections from one WAL generation.
+                    with db_store.read_snapshot():
+                        claim_graph = governance_store.build_claim_graph_projection()
 
             # Only the batch's SQL changes share a write transaction. The index file
             # lock still serializes planning/publication; slow graph and JSON work
@@ -1452,8 +1469,11 @@ def update_index_items(filenames: list[str]):
                     for operation, args, kwargs in sql_actions:
                         operation(*args, **kwargs)
             if index_data is not None:
-                _write_index(output_path, index_data)
-                _write_claim_graph(str(get_claim_graph_path()), claim_graph)
+                touched_keys = [fn[:-3] for fn in valid_filenames]
+                _write_index(output_path, index_data, node_keys=touched_keys)
+                if claim_graph is not None:
+                    _write_claim_graph(claim_graph_path, claim_graph)
+                    _LAST_CLAIM_TOPOLOGY_WRITE[claim_graph_path] = time.monotonic()
     except Timeout:
         raise TimeoutError(f"Timeout while acquiring lock for {output_path}")
 

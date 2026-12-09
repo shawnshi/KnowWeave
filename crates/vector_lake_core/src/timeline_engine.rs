@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -7,7 +8,7 @@ use rayon::prelude::*;
 
 use crate::bin_codec::{read_snapshot, sha256_hex_24, sha256_hex_64, write_snapshot, BinReader, BinWriter};
 
-const TIMELINE_SNAP_VERSION: u32 = 1;
+const TIMELINE_SNAP_VERSION: u32 = 2;
 
 #[inline]
 fn is_leap_year(y: i32) -> bool {
@@ -120,25 +121,6 @@ fn sqlite_like_match(haystack: &str, pattern: &str) -> bool {
     pi == plen
 }
 
-#[inline]
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.len() > hb.len() {
-        return false;
-    }
-    if needle.is_ascii() {
-        hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
-    } else {
-        let nl = needle.to_ascii_lowercase();
-        let hl = haystack.to_ascii_lowercase();
-        hl.contains(&nl)
-    }
-}
-
 struct TimelineRow {
     id: String,
     event_date: Option<String>,
@@ -154,16 +136,26 @@ struct TimelineRow {
     source_file: String,
 }
 
-#[pyclass]
-pub struct TimelineRamIndex {
-    rows_by_coarse: Vec<TimelineRow>,
-    rows_by_raw: Vec<TimelineRow>,
+struct TimelineIndexData {
+    rows: Vec<TimelineRow>,
+    order_coarse: Vec<u32>,
+    order_raw: Vec<u32>,
+    action_coarse: HashMap<String, Vec<u32>>,
+    action_raw: HashMap<String, Vec<u32>>,
     has_coarse: bool,
 }
 
+#[pyclass]
+pub struct TimelineRamIndex {
+    inner: Arc<TimelineIndexData>,
+}
+
 impl TimelineRamIndex {
-    fn sort_rows(rows: &mut Vec<TimelineRow>, use_coarse_order: bool) {
-        rows.sort_by(|a, b| {
+    fn sort_indices(rows: &[TimelineRow], use_coarse_order: bool) -> Vec<u32> {
+        let mut order: Vec<u32> = (0..rows.len() as u32).collect();
+        order.sort_by(|&ia, &ib| {
+            let a = &rows[ia as usize];
+            let b = &rows[ib as usize];
             let ka = if use_coarse_order { a.order_key.as_deref() } else { a.event_date.as_deref() };
             let kb = if use_coarse_order { b.order_key.as_deref() } else { b.event_date.as_deref() };
             match (ka, kb) {
@@ -174,6 +166,20 @@ impl TimelineRamIndex {
             }
             .then_with(|| a.id.cmp(&b.id))
         });
+        order
+    }
+
+    fn build_action_buckets(rows: &[TimelineRow], order: &[u32]) -> HashMap<String, Vec<u32>> {
+        let mut buckets: HashMap<String, Vec<u32>> = HashMap::new();
+        for &idx in order {
+            let act = &rows[idx as usize].action_lower;
+            if let Some(bucket) = buckets.get_mut(act) {
+                bucket.push(idx);
+            } else {
+                buckets.insert(act.clone(), vec![idx]);
+            }
+        }
+        buckets
     }
 
     fn build_row(
@@ -202,65 +208,72 @@ impl TimelineRamIndex {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(self.rows_by_raw.len() * 192 + 16);
-        w.write_bool(self.has_coarse);
-        for slice in [&self.rows_by_coarse, &self.rows_by_raw] {
-            w.write_u32(slice.len() as u32);
-            for r in slice {
-                w.write_str(&r.id);
-                w.write_opt_str(r.event_date.as_deref());
-                w.write_opt_str(r.order_key.as_deref());
-                w.write_str(&r.action);
-                w.write_str(&r.description);
-                w.write_str(&r.entity_id);
-                w.write_str(&r.entity_title);
-                w.write_str(&r.source_file);
-            }
+    fn encode_data(data: &TimelineIndexData) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(data.rows.len() * 200 + 16);
+        w.write_bool(data.has_coarse);
+        w.write_u32(data.rows.len() as u32);
+        for r in &data.rows {
+            w.write_str(&r.id);
+            w.write_opt_str(r.event_date.as_deref());
+            w.write_opt_str(r.order_key.as_deref());
+            w.write_str(&r.action);
+            w.write_str(&r.description);
+            w.write_str(&r.entity_id);
+            w.write_str(&r.entity_title);
+            w.write_str(&r.source_file);
         }
+        w.write_vec_u32(&data.order_coarse);
+        w.write_vec_u32(&data.order_raw);
         w.into_vec()
     }
 
-    fn decode(raw: &[u8]) -> Option<Self> {
+    fn decode_data(raw: &[u8]) -> Option<TimelineIndexData> {
         let mut rd = BinReader::new(raw);
         let has_coarse = rd.read_bool()?;
-        let mut read_list = || -> Option<Vec<TimelineRow>> {
-            let n = rd.read_u32()? as usize;
-            let mut list = Vec::with_capacity(n);
-            for _ in 0..n {
-                let id = rd.read_str()?;
-                let event_date = rd.read_opt_str()?;
-                let order_key = rd.read_opt_str()?;
-                let action = rd.read_str()?;
-                let description = rd.read_str()?;
-                let entity_id = rd.read_str()?;
-                let entity_title = rd.read_str()?;
-                let source_file = rd.read_str()?;
-                list.push(TimelineRow {
-                    id,
-                    event_date,
-                    order_key,
-                    action_lower: action.to_ascii_lowercase(),
-                    action,
-                    description_lower: description.to_ascii_lowercase(),
-                    description,
-                    entity_id_lower: entity_id.to_ascii_lowercase(),
-                    entity_id,
-                    entity_title_lower: entity_title.to_ascii_lowercase(),
-                    entity_title,
-                    source_file,
-                });
-            }
-            Some(list)
-        };
-        let rows_by_coarse = read_list()?;
-        let rows_by_raw = read_list()?;
-        if !rd.finished() {
+        let n = rd.read_u32()? as usize;
+        let mut rows = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = rd.read_str()?;
+            let event_date = rd.read_opt_str()?;
+            let order_key = rd.read_opt_str()?;
+            let action = rd.read_str()?;
+            let description = rd.read_str()?;
+            let entity_id = rd.read_str()?;
+            let entity_title = rd.read_str()?;
+            let source_file = rd.read_str()?;
+            rows.push(TimelineRow {
+                id,
+                event_date,
+                order_key,
+                action_lower: action.to_ascii_lowercase(),
+                action,
+                description_lower: description.to_ascii_lowercase(),
+                description,
+                entity_id_lower: entity_id.to_ascii_lowercase(),
+                entity_id,
+                entity_title_lower: entity_title.to_ascii_lowercase(),
+                entity_title,
+                source_file,
+            });
+        }
+        let order_coarse = rd.read_vec_u32()?;
+        let order_raw = rd.read_vec_u32()?;
+        if !rd.finished()
+            || order_coarse.len() != rows.len()
+            || order_raw.len() != rows.len()
+            || order_coarse.iter().any(|&i| (i as usize) >= rows.len())
+            || order_raw.iter().any(|&i| (i as usize) >= rows.len())
+        {
             return None;
         }
-        Some(Self {
-            rows_by_coarse,
-            rows_by_raw,
+        let action_coarse = Self::build_action_buckets(&rows, &order_coarse);
+        let action_raw = Self::build_action_buckets(&rows, &order_raw);
+        Some(TimelineIndexData {
+            rows,
+            order_coarse,
+            order_raw,
+            action_coarse,
+            action_raw,
             has_coarse,
         })
     }
@@ -270,6 +283,7 @@ impl TimelineRamIndex {
 impl TimelineRamIndex {
     #[new]
     pub fn new(
+        py: Python<'_>,
         rows: Vec<(
             String,
             Option<String>,
@@ -281,131 +295,157 @@ impl TimelineRamIndex {
         )>,
         has_coarse: bool,
     ) -> Self {
-        let mut raw_rows: Vec<TimelineRow> = rows
-            .iter()
-            .map(|(id, dt, act, desc, eid, etitle, src)| {
-                Self::build_row(
-                    id.clone(),
-                    dt.clone(),
-                    act.clone(),
-                    desc.clone(),
-                    eid.clone(),
-                    etitle.clone(),
-                    src.clone(),
-                )
-            })
-            .collect();
-        let mut coarse_rows: Vec<TimelineRow> = rows
-            .into_iter()
-            .map(|(id, dt, act, desc, eid, etitle, src)| {
-                Self::build_row(id, dt, act, desc, eid, etitle, src)
-            })
-            .collect();
-        Self::sort_rows(&mut raw_rows, false);
-        Self::sort_rows(&mut coarse_rows, true);
+        let data = py.detach(move || {
+            let built_rows: Vec<TimelineRow> = rows
+                .into_iter()
+                .map(|(id, dt, act, desc, eid, etitle, src)| {
+                    Self::build_row(id, dt, act, desc, eid, etitle, src)
+                })
+                .collect();
+            let order_raw = Self::sort_indices(&built_rows, false);
+            let order_coarse = Self::sort_indices(&built_rows, true);
+            let action_coarse = Self::build_action_buckets(&built_rows, &order_coarse);
+            let action_raw = Self::build_action_buckets(&built_rows, &order_raw);
+            TimelineIndexData {
+                rows: built_rows,
+                order_coarse,
+                order_raw,
+                action_coarse,
+                action_raw,
+                has_coarse,
+            }
+        });
         Self {
-            rows_by_coarse: coarse_rows,
-            rows_by_raw: raw_rows,
-            has_coarse,
+            inner: Arc::new(data),
         }
     }
 
     #[pyo3(signature = (entity_name=None, action=None, limit=10, use_coarse=None))]
     pub fn query(
         &self,
+        py: Python<'_>,
         entity_name: Option<&str>,
         action: Option<&str>,
         limit: usize,
         use_coarse: Option<bool>,
     ) -> Vec<(Option<String>, String, String, String, String, String)> {
-        let max_out = limit.max(1);
-        let coarse = use_coarse.unwrap_or(self.has_coarse);
-        let rows = if coarse {
-            &self.rows_by_coarse
-        } else {
-            &self.rows_by_raw
-        };
-
-        let ent_filter = entity_name.filter(|s| !s.is_empty());
-        let ent_wildcard = ent_filter.is_some_and(|s| s.contains('%') || s.contains('_'));
-        let ent_pattern = ent_filter.map(|s| {
-            let low = s.to_ascii_lowercase();
-            if ent_wildcard {
-                format!("%{}%", low)
+        let data = Arc::clone(&self.inner);
+        let entity_owned = entity_name.map(|s| s.to_string());
+        let action_owned = action.map(|s| s.to_string());
+        py.detach(move || {
+            let max_out = limit.max(1);
+            let coarse = use_coarse.unwrap_or(data.has_coarse);
+            let order: &[u32] = if coarse {
+                &data.order_coarse
             } else {
-                low
-            }
-        });
+                &data.order_raw
+            };
 
-        let act_clean = action.map(|s| s.trim()).filter(|s| !s.is_empty());
-        let act_is_like = act_clean.is_some_and(|s| s.contains('%') || s.contains('*') || s.contains('?'));
-        let act_pattern = act_clean.map(|s| {
-            let low = s.to_ascii_lowercase();
-            if act_is_like {
-                format!("%{}%", low.replace('*', "%"))
-            } else {
-                low
-            }
-        });
-
-        let mut out = Vec::with_capacity(max_out.min(64));
-        for row in rows {
-            if let Some(ref pat) = ent_pattern {
-                let matched = if ent_wildcard {
-                    sqlite_like_match(&row.entity_id_lower, pat)
-                        || sqlite_like_match(&row.entity_title_lower, pat)
-                        || sqlite_like_match(&row.description_lower, pat)
+            let ent_filter = entity_owned.as_deref().filter(|s| !s.is_empty());
+            let ent_wildcard = ent_filter.is_some_and(|s| s.contains('%') || s.contains('_'));
+            let ent_pattern = ent_filter.map(|s| {
+                let low = s.to_ascii_lowercase();
+                if ent_wildcard {
+                    format!("%{}%", low)
                 } else {
-                    contains_ignore_ascii_case(&row.entity_id_lower, pat)
-                        || contains_ignore_ascii_case(&row.entity_title_lower, pat)
-                        || contains_ignore_ascii_case(&row.description_lower, pat)
+                    low
+                }
+            });
+
+            let act_clean = action_owned.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+            let act_is_like =
+                act_clean.is_some_and(|s| s.contains('%') || s.contains('*') || s.contains('?'));
+            let act_pattern = act_clean.map(|s| {
+                let low = s.to_ascii_lowercase();
+                if act_is_like {
+                    format!("%{}%", low.replace('*', "%"))
+                } else {
+                    low
+                }
+            });
+
+            let candidate_indices: &[u32] = if let (Some(ref apat), false) = (&act_pattern, act_is_like) {
+                let buckets = if coarse {
+                    &data.action_coarse
+                } else {
+                    &data.action_raw
                 };
-                if !matched {
-                    continue;
+                match buckets.get(apat.as_str()) {
+                    Some(b) => b.as_slice(),
+                    None => return Vec::new(),
+                }
+            } else {
+                order
+            };
+
+            let mut out = Vec::with_capacity(max_out.min(64));
+            for &idx in candidate_indices {
+                let row = &data.rows[idx as usize];
+                if let Some(ref pat) = ent_pattern {
+                    let matched = if ent_wildcard {
+                        sqlite_like_match(&row.entity_id_lower, pat)
+                            || sqlite_like_match(&row.entity_title_lower, pat)
+                            || sqlite_like_match(&row.description_lower, pat)
+                    } else {
+                        let p = pat.as_str();
+                        row.entity_id_lower.contains(p)
+                            || row.entity_title_lower.contains(p)
+                            || row.description_lower.contains(p)
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+                if let Some(ref apat) = act_pattern {
+                    if act_is_like && !sqlite_like_match(&row.action_lower, apat) {
+                        continue;
+                    }
+                }
+                out.push((
+                    row.event_date.clone(),
+                    row.action.clone(),
+                    row.description.clone(),
+                    row.entity_id.clone(),
+                    row.entity_title.clone(),
+                    row.source_file.clone(),
+                ));
+                if out.len() >= max_out {
+                    break;
                 }
             }
-            if let Some(ref apat) = act_pattern {
-                let matched = if act_is_like {
-                    sqlite_like_match(&row.action_lower, apat)
-                } else {
-                    row.action_lower == *apat
-                };
-                if !matched {
-                    continue;
-                }
-            }
-            out.push((
-                row.event_date.clone(),
-                row.action.clone(),
-                row.description.clone(),
-                row.entity_id.clone(),
-                row.entity_title.clone(),
-                row.source_file.clone(),
-            ));
-            if out.len() >= max_out {
-                break;
-            }
-        }
-        out
+            out
+        })
     }
 
     pub fn len(&self) -> usize {
-        self.rows_by_coarse.len()
+        self.inner.rows.len()
     }
 
     pub fn has_coarse(&self) -> bool {
-        self.has_coarse
+        self.inner.has_coarse
     }
 
-    pub fn save_snapshot(&self, path: &str, stamp: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let payload = self.encode();
-        write_snapshot(path, TIMELINE_SNAP_VERSION, stamp.as_bytes(), &payload)
+    pub fn save_snapshot(&self, py: Python<'_>, path: &str, stamp: &Bound<'_, PyBytes>) -> PyResult<()> {
+        let data = Arc::clone(&self.inner);
+        let path_owned = path.to_string();
+        let stamp_owned = stamp.as_bytes().to_vec();
+        py.detach(move || {
+            let payload = Self::encode_data(&data);
+            write_snapshot(&path_owned, TIMELINE_SNAP_VERSION, &stamp_owned, &payload)
+        })
     }
 
     #[staticmethod]
-    pub fn load_snapshot(path: &str, expected_stamp: &Bound<'_, PyBytes>) -> Option<Self> {
-        let raw = read_snapshot(path, TIMELINE_SNAP_VERSION, expected_stamp.as_bytes())?;
-        Self::decode(&raw)
+    pub fn load_snapshot(py: Python<'_>, path: &str, expected_stamp: &Bound<'_, PyBytes>) -> Option<Self> {
+        let path_owned = path.to_string();
+        let expected = expected_stamp.as_bytes().to_vec();
+        let decoded = py.detach(move || {
+            let raw = read_snapshot(&path_owned, TIMELINE_SNAP_VERSION, &expected)?;
+            Self::decode_data(&raw)
+        })?;
+        Some(Self {
+            inner: Arc::new(decoded),
+        })
     }
 }
 

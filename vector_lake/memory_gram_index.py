@@ -551,156 +551,121 @@ def _rebuild_memory_gram_index_locked(conn: sqlite3.Connection, *, batch_docs: i
     def _phase(name: str, started_at: float) -> None:
         phase_seconds[name] = time.perf_counter() - started_at
 
-    for scratch in scratch_tables:
-        conn.execute(f"DROP TABLE IF EXISTS {scratch}")
-    # Every document in the base needs an identity before it can be staged, and a rebuild is the
-    # only place that can allocate the missing ones in bulk: a write allocates its own through
-    # the insert trigger, but a database written by a release that had no identity table has
-    # none for its existing corpus.  ``INSERT OR IGNORE`` rather than the trigger's ``NOT EXISTS``
-    # guard because this is a top-level statement, not a nested trigger body.
-    #
-    # The queue is then cleared when it was written under a different format version: its numbers
-    # name the *previous* base's document namespace, and this rebuild discards that base whole, so
-    # every marker in it is moot.  Keeping them would resolve them against identities they were
-    # never about -- over-conservatively at best, and this is the one rebuild that cannot afford
-    # to leave the index unusable afterwards, since the operator has to run it by hand.
-    previous_format = gram_index_state().get("format_version")
-    with transaction():
-        conn.execute(
-            "INSERT OR IGNORE INTO operational_memory_gram_docs (memory_id) "
-            "SELECT memory_id FROM operational_memory"
-        )
-        if previous_format != GRAM_FORMAT_VERSION:
-            conn.execute("DELETE FROM operational_memory_gram_dirty")
-    conn.execute(
-        "CREATE TABLE operational_memory_gram_stage ("
-        "gram TEXT NOT NULL, doc INTEGER NOT NULL, mask INTEGER NOT NULL, "
-        "PRIMARY KEY (gram, doc)) WITHOUT ROWID"
-    )
-    conn.execute(
-        "CREATE TABLE operational_memory_gram_stamp ("
-        "doc INTEGER PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID"
-    )
-    conn.execute(
-        "CREATE TABLE operational_memory_gram_new (gram TEXT PRIMARY KEY, postings BLOB NOT NULL)"
-    )
-
-    # Phase 1 -- staged postings plus the per-document fence, one committed transaction per
-    # batch.  Keyset pagination on ``rowid`` with the cursor closed before the commit: SQLite
-    # plans ``rowid > ?`` as an INTEGER PRIMARY KEY search, and closing it matters.  A read
-    # snapshot that spans a commit by another connection cannot be upgraded to a write
-    # transaction in WAL mode (SQLITE_BUSY_SNAPSHOT), so a long-lived cursor here makes the next
-    # batch fail closed for the whole lock budget -- reproduced as a 20 s timeout with an
-    # external 0.16 s write in between.
-    staged_docs = 0
-    last_doc = 0
-    _started = time.perf_counter()
-    while True:
-        # Keyset pagination on the *identity* number, not on the projection's rowid: the projection
-        # can be re-derived while this runs, which renumbers its rows but not a document's identity.
-        rows = conn.execute(
-            "SELECT g.doc AS doc, i.key_blob, i.text_blob, i.page_blob "
-            "FROM operational_memory_gram_docs AS g "
-            "JOIN operational_memory_index AS i ON i.memory_id = g.memory_id "
-            "WHERE g.doc > ? ORDER BY g.doc LIMIT ?",
-            (last_doc, max(1, int(batch_docs))),
-        ).fetchall()
-        if not rows:
-            break
-        payload: list[tuple[str, int, int]] = []
-        stamps: list[tuple[int, str]] = []
-        for row in rows:
-            blobs = (row["key_blob"] or "", row["text_blob"] or "", row["page_blob"] or "")
-            grams = extract_grams(*blobs)
-            payload.extend((gram, row["doc"], mask) for gram, mask in grams.items())
-            stamps.append((row["doc"], _document_digest(*blobs)))
-        with transaction():
-            if payload:
-                # Sorted inserts, not incidentally: the staging table is a WITHOUT ROWID b-tree
-                # keyed on ``(gram, doc)`` while the payload is built in document order, so an
-                # unsorted batch touches scattered leaf pages for every row.  Measured on a 5 M-row
-                # b-tree, one 360 000-row batch costs 3.32 s unsorted against 0.66 s sorted -- and
-                # the gap widens with the table, which is what put a ~21 s write-lock hold inside
-                # a late batch of the live rebuild.
-                payload.sort()
-                conn.executemany(
-                    "INSERT OR REPLACE INTO operational_memory_gram_stage (gram, doc, mask) VALUES (?, ?, ?)",
-                    payload,
-                )
-            conn.executemany(
-                "INSERT OR REPLACE INTO operational_memory_gram_stamp (doc, digest) VALUES (?, ?)",
-                stamps,
-            )
-        last_doc = rows[-1]["doc"]
-        staged_docs += len(rows)
-    _phase("stage", _started)
-
-    # Phase 2 -- pack staging into a private next-generation base, one transaction per chunk of
-    # *whole* gram groups.  The chunk bounds come from the ordered gram list, so a group is
-    # never split across chunks: paging on ``gram > last`` alone would silently drop the rest of
-    # a group that straddled the boundary, and carrying the buffer across chunks instead means
-    # re-reading groups.  ``gram >= ? AND gram <= ?`` is a range search on the primary key, which
-    # a compound ``(gram, doc) > (?, ?)`` keyset is not -- that planned as a full scan and made
-    # the rebuild 2.4x slower.
-    gram_list = [
-        row[0]
-        for row in conn.execute(
-            "SELECT DISTINCT gram FROM operational_memory_gram_stage ORDER BY gram"
-        )
-    ]
-    gram_count = postings_count = 0
-    _started = time.perf_counter()
-    for start_index in range(0, len(gram_list), PACK_CHUNK_GRAMS):
-        chunk = gram_list[start_index : start_index + PACK_CHUNK_GRAMS]
-        rows = conn.execute(
-            "SELECT gram, doc, mask FROM operational_memory_gram_stage "
-            "WHERE gram >= ? AND gram <= ? ORDER BY gram, doc",
-            (chunk[0], chunk[-1]),
-        ).fetchall()
-        pending: list[tuple[str, bytes]] = []
-        buffer: list[tuple[int, int]] = []
-        current_gram: str | None = None
-        for gram, doc, mask in rows:
-            if gram != current_gram:
-                if current_gram is not None:
-                    pending.append((current_gram, _pack(buffer)))
-                    gram_count += 1
-                    postings_count += len(buffer)
-                current_gram = gram
-                buffer = []
-            buffer.append((doc, mask))
-        if current_gram is not None:
-            pending.append((current_gram, _pack(buffer)))
-            gram_count += 1
-            postings_count += len(buffer)
-        if pending:
-            with transaction():
-                conn.executemany(
-                    "INSERT OR REPLACE INTO operational_memory_gram_new (gram, postings) VALUES (?, ?)",
-                    pending,
-                )
-    _phase("pack", _started)
-
-    # Phase 3 -- publish.  One short transaction: fence the change markers, swap the new base in
-    # by DDL, and record the state.  ``DELETE`` + ``INSERT ... SELECT`` was tried first and
-    # costs ~20 s for 421 575 grams / 105 MB of blobs inside the transaction -- a window longer
-    # than the 20 s writer-lock budget, so a concurrent writer could still be refused once per
-    # rebuild (measured: a 23.5 s lock wait).  ``DROP`` + ``RENAME`` is atomic, transactional and
-    # effectively free; nothing references the table by name (the change markers live in
-    # ``operational_memory_gram_dirty``), and the renamed table brings its own index.
-    _started = time.perf_counter()
-    with transaction():
-        dropped, kept = _drop_markers_whose_snapshot_is_current(conn)
-        conn.execute("DROP TABLE operational_memory_gram")
-        conn.execute("ALTER TABLE operational_memory_gram_new RENAME TO operational_memory_gram")
-        _record_state(conn, staged_docs, gram_count, postings_count, staged_docs)
-        for scratch in ("operational_memory_gram_stage", "operational_memory_gram_stamp"):
-            conn.execute(f"DROP TABLE IF EXISTS {scratch}")
-    _phase("publish", _started)
     try:
-        conn.execute(f"PRAGMA wal_autocheckpoint={int(previous_autocheckpoint or 1000)}")
-    except sqlite3.Error as exc:  # noqa: BLE001 - a lost pragma only costs I/O later
-        log.warning("Could not restore wal_autocheckpoint: %s", exc)
+        for scratch in scratch_tables:
+            conn.execute(f"DROP TABLE IF EXISTS {scratch}")
+        previous_format = gram_index_state().get("format_version")
+        with transaction():
+            conn.execute(
+                "INSERT OR IGNORE INTO operational_memory_gram_docs (memory_id) "
+                "SELECT memory_id FROM operational_memory"
+            )
+            if previous_format != GRAM_FORMAT_VERSION:
+                conn.execute("DELETE FROM operational_memory_gram_dirty")
+        conn.execute(
+            "CREATE TABLE operational_memory_gram_stage ("
+            "gram TEXT NOT NULL, doc INTEGER NOT NULL, mask INTEGER NOT NULL, "
+            "PRIMARY KEY (gram, doc)) WITHOUT ROWID"
+        )
+        conn.execute(
+            "CREATE TABLE operational_memory_gram_stamp ("
+            "doc INTEGER PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID"
+        )
+        conn.execute(
+            "CREATE TABLE operational_memory_gram_new (gram TEXT PRIMARY KEY, postings BLOB NOT NULL)"
+        )
+
+        # Phase 1 -- staged postings plus the per-document fence, one committed transaction per batch.
+        staged_docs = 0
+        last_doc = 0
+        _started = time.perf_counter()
+        while True:
+            rows = conn.execute(
+                "SELECT g.doc AS doc, i.key_blob, i.text_blob, i.page_blob "
+                "FROM operational_memory_gram_docs AS g "
+                "JOIN operational_memory_index AS i ON i.memory_id = g.memory_id "
+                "WHERE g.doc > ? ORDER BY g.doc LIMIT ?",
+                (last_doc, max(1, int(batch_docs))),
+            ).fetchall()
+            if not rows:
+                break
+            payload: list[tuple[str, int, int]] = []
+            stamps: list[tuple[int, str]] = []
+            for row in rows:
+                blobs = (row["key_blob"] or "", row["text_blob"] or "", row["page_blob"] or "")
+                grams = extract_grams(*blobs)
+                payload.extend((gram, row["doc"], mask) for gram, mask in grams.items())
+                stamps.append((row["doc"], _document_digest(*blobs)))
+            with transaction():
+                if payload:
+                    payload.sort()
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO operational_memory_gram_stage (gram, doc, mask) VALUES (?, ?, ?)",
+                        payload,
+                    )
+                conn.executemany(
+                    "INSERT OR REPLACE INTO operational_memory_gram_stamp (doc, digest) VALUES (?, ?)",
+                    stamps,
+                )
+            last_doc = rows[-1]["doc"]
+            staged_docs += len(rows)
+        _phase("stage", _started)
+
+        # Phase 2 -- pack staging into a private next-generation base, one transaction per chunk.
+        gram_list = [
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT gram FROM operational_memory_gram_stage ORDER BY gram"
+            )
+        ]
+        gram_count = postings_count = 0
+        _started = time.perf_counter()
+        for start_index in range(0, len(gram_list), PACK_CHUNK_GRAMS):
+            chunk = gram_list[start_index : start_index + PACK_CHUNK_GRAMS]
+            rows = conn.execute(
+                "SELECT gram, doc, mask FROM operational_memory_gram_stage "
+                "WHERE gram >= ? AND gram <= ? ORDER BY gram, doc",
+                (chunk[0], chunk[-1]),
+            ).fetchall()
+            pending: list[tuple[str, bytes]] = []
+            buffer: list[tuple[int, int]] = []
+            current_gram: str | None = None
+            for gram, doc, mask in rows:
+                if gram != current_gram:
+                    if current_gram is not None:
+                        pending.append((current_gram, _pack(buffer)))
+                        gram_count += 1
+                        postings_count += len(buffer)
+                    current_gram = gram
+                    buffer = []
+                buffer.append((doc, mask))
+            if current_gram is not None:
+                pending.append((current_gram, _pack(buffer)))
+                gram_count += 1
+                postings_count += len(buffer)
+            if pending:
+                with transaction():
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO operational_memory_gram_new (gram, postings) VALUES (?, ?)",
+                        pending,
+                    )
+        _phase("pack", _started)
+
+        # Phase 3 -- publish.
+        _started = time.perf_counter()
+        with transaction():
+            dropped, kept = _drop_markers_whose_snapshot_is_current(conn)
+            conn.execute("DROP TABLE operational_memory_gram")
+            conn.execute("ALTER TABLE operational_memory_gram_new RENAME TO operational_memory_gram")
+            _record_state(conn, staged_docs, gram_count, postings_count, staged_docs)
+            for scratch in ("operational_memory_gram_stage", "operational_memory_gram_stamp"):
+                conn.execute(f"DROP TABLE IF EXISTS {scratch}")
+        _phase("publish", _started)
+    finally:
+        try:
+            conn.execute(f"PRAGMA wal_autocheckpoint={int(previous_autocheckpoint or 1000)}")
+        except sqlite3.Error as exc:  # noqa: BLE001 - a lost pragma only costs I/O later
+            log.warning("Could not restore wal_autocheckpoint: %s", exc)
     # Reclaim what deferring the auto-checkpoint just accumulated.  Without this a manual
     # ``cli.py gram-index --apply`` left a multi-gigabyte WAL until the next scheduled
     # occurrence -- measured at 2 051 MB after one live rebuild.  Best effort: the scheduled

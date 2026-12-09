@@ -111,7 +111,9 @@ struct PprIndexData {
     /// 该节点是否是输入邻接表的键：旧实现里只有键会在每轮被重置为 restart_mass，
     /// 也只会在结果里以 0.0 分的形态出现。
     in_adj: Vec<bool>,
-    edges: Vec<Vec<(u32, f64)>>,
+    edge_offsets: Vec<u32>,
+    edge_targets: Vec<u32>,
+    edge_weights: Vec<f64>,
     row_sum: Vec<f64>,
 }
 
@@ -125,51 +127,64 @@ pub struct PprIndex {
 #[pymethods]
 impl PprIndex {
     #[new]
-    pub fn new(adj: HashMap<String, Vec<(String, f64)>>) -> Self {
-        // 节点集 = 邻接表键 ∪ 邻居目标。悬挂目标（只作为邻居出现）必须收进来：旧实现里
-        // 它们能通过 entry 拿分并出现在结果中。
-        let mut nodes: Vec<String> = adj.keys().cloned().collect();
-        for (_source, neighbors) in adj.iter() {
-            for (target, _weight) in neighbors {
-                if !adj.contains_key(target) {
-                    nodes.push(target.clone());
+    pub fn new(py: Python<'_>, adj: HashMap<String, Vec<(String, f64)>>) -> Self {
+        let data = py.detach(move || {
+            // 节点集 = 邻接表键 ∪ 邻居目标。悬挂目标（只作为邻居出现）必须收进来：旧实现里
+            // 它们能通过 entry 拿分并出现在结果中。
+            let mut nodes: Vec<String> = adj.keys().cloned().collect();
+            for (_source, neighbors) in adj.iter() {
+                for (target, _weight) in neighbors {
+                    if !adj.contains_key(target) {
+                        nodes.push(target.clone());
+                    }
                 }
             }
-        }
-        nodes.sort();
-        nodes.dedup();
+            nodes.sort();
+            nodes.dedup();
 
-        let index_of: HashMap<String, u32> = nodes
-            .iter()
-            .enumerate()
-            .map(|(i, key)| (key.clone(), i as u32))
-            .collect();
-        let in_adj: Vec<bool> = nodes.iter().map(|key| adj.contains_key(key)).collect();
+            let index_of: HashMap<String, u32> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, key)| (key.clone(), i as u32))
+                .collect();
+            let in_adj: Vec<bool> = nodes.iter().map(|key| adj.contains_key(key)).collect();
 
-        let mut edges: Vec<Vec<(u32, f64)>> = vec![Vec::new(); nodes.len()];
-        let mut row_sum: Vec<f64> = vec![0.0; nodes.len()];
-        for (source, neighbors) in adj.iter() {
-            let i = index_of[source] as usize;
-            let mut list: Vec<(u32, f64)> = Vec::with_capacity(neighbors.len());
-            let mut total = 0.0f64;
-            for (target, weight) in neighbors {
-                list.push((index_of[target], *weight));
-                if weight.is_finite() && *weight > 0.0 {
-                    total += *weight;
+            let mut adj_by_idx: Vec<&Vec<(String, f64)>> = Vec::new();
+            let total_edges: usize = adj.values().map(|v| v.len()).sum();
+            let mut edge_offsets: Vec<u32> = Vec::with_capacity(nodes.len() + 1);
+            let mut edge_targets: Vec<u32> = Vec::with_capacity(total_edges);
+            let mut edge_weights: Vec<f64> = Vec::with_capacity(total_edges);
+            let mut row_sum: Vec<f64> = vec![0.0; nodes.len()];
+            let _ = &mut adj_by_idx;
+
+            for (i, node_key) in nodes.iter().enumerate() {
+                edge_offsets.push(edge_targets.len() as u32);
+                if let Some(neighbors) = adj.get(node_key) {
+                    let mut total = 0.0f64;
+                    for (target, weight) in neighbors {
+                        edge_targets.push(index_of[target]);
+                        edge_weights.push(*weight);
+                        if weight.is_finite() && *weight > 0.0 {
+                            total += *weight;
+                        }
+                    }
+                    row_sum[i] = total;
                 }
             }
-            edges[i] = list;
-            row_sum[i] = total;
-        }
+            edge_offsets.push(edge_targets.len() as u32);
 
-        PprIndex {
-            inner: Arc::new(PprIndexData {
+            PprIndexData {
                 nodes,
                 index_of,
                 in_adj,
-                edges,
+                edge_offsets,
+                edge_targets,
+                edge_weights,
                 row_sum,
-            }),
+            }
+        });
+        PprIndex {
+            inner: Arc::new(data),
         }
     }
 
@@ -179,19 +194,20 @@ impl PprIndex {
 
     /// 已解析出边的节点数，供 Python 侧的缓存键与自检使用。
     fn edge_count(&self) -> usize {
-        self.inner.edges.iter().map(|row| row.len()).sum()
+        self.inner.edge_targets.len()
     }
 }
 
 /// 在预构建索引上做 Personalized PageRank；与 `fast_personalized_pagerank` 逐位相同。
 #[pyfunction]
-#[pyo3(signature = (index, seed_keys, alpha=None, steps=None))]
+#[pyo3(signature = (index, seed_keys, alpha=None, steps=None, positive_only=false))]
 pub fn prepared_personalized_pagerank(
     py: Python<'_>,
     index: &PprIndex,
     seed_keys: Vec<String>,
     alpha: Option<f64>,
     steps: Option<usize>,
+    positive_only: bool,
 ) -> Vec<(String, f64)> {
     let data = Arc::clone(&index.inner);
     py.detach(move || {
@@ -270,11 +286,14 @@ pub fn prepared_personalized_pagerank(
                     dangling_mass += score;
                     continue;
                 }
-                for (target, weight) in &index.edges[i] {
-                    if !weight.is_finite() || *weight <= 0.0 {
+                let start = index.edge_offsets[i] as usize;
+                let end = index.edge_offsets[i + 1] as usize;
+                for pos in start..end {
+                    let weight = index.edge_weights[pos];
+                    if !weight.is_finite() || weight <= 0.0 {
                         continue;
                     }
-                    let j = *target as usize;
+                    let j = index.edge_targets[pos] as usize;
                     next[j] += alpha_val * score * (weight / total);
                     next_present[j] = true;
                 }
@@ -295,9 +314,13 @@ pub fn prepared_personalized_pagerank(
             std::mem::swap(&mut cur_present, &mut next_present);
         }
 
-        let mut result: Vec<(String, f64)> = Vec::with_capacity(node_count);
+        let mut result: Vec<(String, f64)> = if positive_only {
+            Vec::new()
+        } else {
+            Vec::with_capacity(node_count)
+        };
         for i in 0..node_count {
-            if cur_present[i] {
+            if cur_present[i] && (!positive_only || cur[i] > 0.0) {
                 result.push((index.nodes[i].clone(), cur[i]));
             }
         }

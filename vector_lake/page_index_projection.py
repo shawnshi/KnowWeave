@@ -47,7 +47,14 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from vector_lake.db_store import get_connection, get_db_path, init_db, read_snapshot, transaction
+from vector_lake.db_store import (
+    get_cache_revision,
+    get_connection,
+    get_db_path,
+    init_db,
+    read_snapshot,
+    transaction,
+)
 from vector_lake.link_resolution import build_link_map, declared_names_from_nodes, resolve_link_target
 from vector_lake.wiki_utils import get_index_path
 from vector_lake.schema_validator import canonical_domain
@@ -509,7 +516,7 @@ def _load_index_json() -> dict | None:
 
 _NAME_INDEX_CACHE: OrderedDict[tuple, tuple[list[tuple[str, dict]], object | None, dict[tuple[str, str], list[int]]]] = OrderedDict()
 _NAME_INDEX_LOCK = threading.RLock()
-_NAME_INDEX_CACHE_LIMIT = 2
+_NAME_INDEX_CACHE_LIMIT = 1
 _EDITION_DECLARED_RE = re.compile(r'(.+?)[\s_-]+([1-9][0-9]*)')
 
 
@@ -561,14 +568,19 @@ def _sqlite_name_index_snapshot():
             return None
         if state is None:
             return None
-        key = (
-            "projection",
-            _scope_source_identity(),
-            tuple(state),
-            int(conn.execute("PRAGMA data_version").fetchone()[0]),
-            int(conn.total_changes),
-            int(conn.execute("PRAGMA schema_version").fetchone()[0]),
-        )
+        node_rev = get_cache_revision(conn, "page_index_nodes")
+        sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        if node_rev is not None:
+            key = ("projection", _scope_source_identity(), tuple(state), "rev", node_rev, sv)
+        else:
+            key = (
+                "projection",
+                _scope_source_identity(),
+                tuple(state),
+                int(conn.execute("PRAGMA data_version").fetchone()[0]),
+                int(conn.total_changes),
+                sv,
+            )
         with _NAME_INDEX_LOCK:
             cached = _NAME_INDEX_CACHE.get(key)
             if cached is not None:
@@ -729,7 +741,7 @@ def _fact_entity_context(query, domain=None, cluster=None):
         close_rows = rows.close
     matches = {}
     limit = _env_positive_int('VECTOR_LAKE_CANDIDATE_DEPTH', CANDIDATE_DEPTH)
-    count = 0
+    candidates: list[tuple[str, list[tuple[int, int]]]] = []
     try:
         for key, node in rows:
             runtime.checkpoint()
@@ -743,18 +755,24 @@ def _fact_entity_context(query, domain=None, cluster=None):
                 spans += _declared_edition_spans(edition, key, node)
             if not spans:
                 continue
-            full = catalog.nodes_by_key([key]).get(key)
-            if full is None:
-                continue
-            count += 1
-            if count > limit:
-                return None
-            identity = str(full.get('id') or key)
-            if identity not in matches:
-                matches[identity] = ((key, full), set())
-            matches[identity][1].update(spans)
+            candidates.append((key, spans))
     finally:
         close_rows()
+    if not candidates:
+        return None
+    full_map = catalog.nodes_by_key([key for key, _ in candidates])
+    count = 0
+    for key, spans in candidates:
+        full = full_map.get(key)
+        if full is None:
+            continue
+        count += 1
+        if count > limit:
+            return None
+        identity = str(full.get('id') or key)
+        if identity not in matches:
+            matches[identity] = ((key, full), set())
+        matches[identity][1].update(spans)
     # Only fully embedded mentions can be shadowed. Equal spans, partial overlap,
     # or a second independent occurrence must retain ambiguity (RQ05/RQ07/RQ08/RQ09).
     survivors = []
@@ -1057,6 +1075,7 @@ def _catalog_cache_key():
 
 def reset_catalog_cache() -> None:
     """Drop the cached fallback catalog (tests, and explicit memory release)."""
+    global _NODE_JSON_CACHE_BYTES
     with _CATALOG_LOCK:
         _CATALOG_CACHE["key"] = None
         _CATALOG_CACHE["catalog"] = None
@@ -1067,6 +1086,7 @@ def reset_catalog_cache() -> None:
         _NAME_INDEX_CACHE.clear()
     with _NODE_JSON_LOCK:
         _NODE_JSON_CACHE.clear()
+        _NODE_JSON_CACHE_BYTES = 0
         _FILTER_FIELDS_CACHE.clear()
 
 
@@ -1114,10 +1134,14 @@ def read_catalog():
     return catalog, _fallback_note()
 
 
-_NODE_JSON_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_NODE_JSON_CACHE: OrderedDict[tuple, tuple[dict, int]] = OrderedDict()
 _FILTER_FIELDS_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_NODE_JSON_STAMP: tuple | None = None
+_FILTER_FIELDS_STAMP: tuple | None = None
 _NODE_JSON_LOCK = threading.RLock()
 _NODE_JSON_CACHE_LIMIT = 2048
+_NODE_JSON_MAX_BYTES = 16 * 1024 * 1024
+_NODE_JSON_CACHE_BYTES = 0
 
 
 def _read_stamp(conn) -> tuple | None:
@@ -1128,8 +1152,11 @@ def _read_stamp(conn) -> tuple | None:
         except Exception:
             return None
     try:
-        dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
         sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        node_rev = get_cache_revision(conn, "page_index_nodes")
+        if node_rev is not None:
+            return (str(get_db_path()), "rev", node_rev, sv)
+        dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
         return (str(get_db_path()), dv, int(conn.total_changes), sv)
     except Exception:
         return None
@@ -1137,6 +1164,7 @@ def _read_stamp(conn) -> tuple | None:
 
 def nodes_by_key(keys) -> dict[str, dict]:
     """Full node dicts for ``keys``, preserving the caller's key order."""
+    global _NODE_JSON_STAMP, _NODE_JSON_CACHE_BYTES
     ordered = [str(key) for key in keys]
     if not ordered:
         return {}
@@ -1146,6 +1174,10 @@ def nodes_by_key(keys) -> dict[str, dict]:
     missing: list[str] = []
     if stamp is not None:
         with _NODE_JSON_LOCK:
+            if _NODE_JSON_STAMP != stamp:
+                _NODE_JSON_CACHE.clear()
+                _NODE_JSON_CACHE_BYTES = 0
+                _NODE_JSON_STAMP = stamp
             for key in ordered:
                 if key in found:
                     continue
@@ -1153,13 +1185,13 @@ def nodes_by_key(keys) -> dict[str, dict]:
                 cached = _NODE_JSON_CACHE.get(cache_key)
                 if cached is not None:
                     _NODE_JSON_CACHE.move_to_end(cache_key)
-                    found[key] = dict(cached)
+                    found[key] = dict(cached[0])
                 elif key not in missing:
                     missing.append(key)
     else:
         missing = list(dict.fromkeys(ordered))
     if missing:
-        fetched: dict[str, dict] = {}
+        fetched: dict[str, tuple[dict, int]] = {}
         for start in range(0, len(missing), 900):
             chunk = missing[start : start + 900]
             placeholders = ",".join("?" for _ in chunk)
@@ -1168,17 +1200,33 @@ def nodes_by_key(keys) -> dict[str, dict]:
                 chunk,
             ):
                 k = str(row["node_key"])
-                parsed = json.loads(row["node_json"])
-                fetched[k] = parsed
+                raw_json = row["node_json"]
+                parsed = json.loads(raw_json)
+                fetched[k] = (parsed, len(raw_json))
                 found[k] = dict(parsed)
         if stamp is not None and fetched:
             with _NODE_JSON_LOCK:
-                for k, parsed in fetched.items():
+                if _NODE_JSON_STAMP != stamp:
+                    _NODE_JSON_CACHE.clear()
+                    _NODE_JSON_CACHE_BYTES = 0
+                    _NODE_JSON_STAMP = stamp
+                for k, entry in fetched.items():
+                    parsed, byte_len = entry
+                    if byte_len > _NODE_JSON_MAX_BYTES:
+                        continue
                     cache_key = (stamp, k)
-                    _NODE_JSON_CACHE[cache_key] = parsed
+                    prev = _NODE_JSON_CACHE.get(cache_key)
+                    if prev is not None:
+                        _NODE_JSON_CACHE_BYTES -= prev[1]
+                    _NODE_JSON_CACHE[cache_key] = entry
+                    _NODE_JSON_CACHE_BYTES += byte_len
                     _NODE_JSON_CACHE.move_to_end(cache_key)
-                while len(_NODE_JSON_CACHE) > _NODE_JSON_CACHE_LIMIT:
-                    _NODE_JSON_CACHE.popitem(last=False)
+                while (
+                    len(_NODE_JSON_CACHE) > _NODE_JSON_CACHE_LIMIT
+                    or _NODE_JSON_CACHE_BYTES > _NODE_JSON_MAX_BYTES
+                ):
+                    _, evicted = _NODE_JSON_CACHE.popitem(last=False)
+                    _NODE_JSON_CACHE_BYTES = max(0, _NODE_JSON_CACHE_BYTES - evicted[1])
     return {key: found[key] for key in ordered if key in found}
 
 
@@ -1197,6 +1245,7 @@ def filter_fields(keys) -> dict[str, dict]:
     read only these columns.  Returning exactly those keys keeps the two paths equal by
     construction: ``_passes_filters`` sees the same values it would have read from the JSON.
     """
+    global _FILTER_FIELDS_STAMP
     ordered = [str(key) for key in keys]
     if not ordered:
         return {}
@@ -1207,6 +1256,9 @@ def filter_fields(keys) -> dict[str, dict]:
     missing: list[str] = []
     if stamp is not None:
         with _NODE_JSON_LOCK:
+            if _FILTER_FIELDS_STAMP != stamp:
+                _FILTER_FIELDS_CACHE.clear()
+                _FILTER_FIELDS_STAMP = stamp
             for key in ordered:
                 if key in found:
                     continue
@@ -1234,6 +1286,9 @@ def filter_fields(keys) -> dict[str, dict]:
                 found[k] = dict(val)
         if stamp is not None and fetched:
             with _NODE_JSON_LOCK:
+                if _FILTER_FIELDS_STAMP != stamp:
+                    _FILTER_FIELDS_CACHE.clear()
+                    _FILTER_FIELDS_STAMP = stamp
                 for k, val in fetched.items():
                     cache_key = (stamp, k)
                     _FILTER_FIELDS_CACHE[cache_key] = val
@@ -1257,7 +1312,7 @@ def node_summary_lines(limit: int = 50) -> list[str]:
 # --- adjacency --------------------------------------------------------------
 
 _adjacency_lock = threading.RLock()
-_adjacency: dict = {"stamp": None, "data": None, "frozen": None, "generation": 0}
+_adjacency: dict = {"stamp": None, "frozen": None, "generation": 0}
 _scoped_adjacencies: OrderedDict = OrderedDict()
 
 
@@ -1310,7 +1365,6 @@ def scoped_adjacency_is_cached(table) -> bool:
 def _invalidate_adjacency() -> None:
     with _adjacency_lock:
         _adjacency["stamp"] = None
-        _adjacency["data"] = None
         _adjacency["frozen"] = None
         _adjacency["generation"] += 1
         _scoped_adjacencies.clear()
@@ -1344,7 +1398,6 @@ def adjacency_generation() -> int:
             prev = _adjacency.get("db_sig")
             if prev is not None and prev != sig:
                 _adjacency["stamp"] = None
-                _adjacency["data"] = None
                 _adjacency["frozen"] = None
                 _adjacency["generation"] = int(_adjacency.get("generation", 0)) + 1
                 _scoped_adjacencies.clear()
@@ -1383,15 +1436,15 @@ def adjacency() -> dict[str, list[tuple[str, float]]]:
             edge_count = conn.execute("SELECT COUNT(*) FROM page_index_edges").fetchone()[0]
             stamp = (str(get_index_path()), index_file_stamp(), int(edge_count or 0), str(get_db_path()))
         with _adjacency_lock:
-            if _adjacency["stamp"] == stamp and _adjacency["data"] is not None:
-                return {k: list(v) for k, v in _adjacency["data"].items()}
+            if _adjacency["stamp"] == stamp and _adjacency.get("frozen") is not None:
+                return {k: list(v) for k, v in _adjacency["frozen"].items()}
         from vector_lake import retrieval_runtime as _runtime
         _runtime.counter('adjacency_build')
         table = _build_adjacency_table(conn)
+        frozen = _freeze_adjacency(table)
         with _adjacency_lock:
             _adjacency["stamp"] = stamp
-            _adjacency["data"] = table
-            _adjacency["frozen"] = None
+            _adjacency["frozen"] = frozen
             _adjacency["generation"] = int(_adjacency.get("generation", 0)) + 1
             return {k: list(v) for k, v in table.items()}
 
@@ -1409,11 +1462,8 @@ def adjacency_readonly():
             edge_count = conn.execute("SELECT COUNT(*) FROM page_index_edges").fetchone()[0]
             stamp = (str(get_index_path()), index_file_stamp(), int(edge_count or 0), str(get_db_path()))
         with _adjacency_lock:
-            if _adjacency["stamp"] == stamp and _adjacency["data"] is not None:
-                frozen = _adjacency.get("frozen")
-                if frozen is None:
-                    frozen = _freeze_adjacency(_adjacency["data"])
-                    _adjacency["frozen"] = frozen
+            frozen = _adjacency.get("frozen")
+            if _adjacency["stamp"] == stamp and frozen is not None:
                 return frozen
         from vector_lake import retrieval_runtime as _runtime
         _runtime.counter('adjacency_build')
@@ -1421,7 +1471,6 @@ def adjacency_readonly():
         frozen = _freeze_adjacency(table)
         with _adjacency_lock:
             _adjacency["stamp"] = stamp
-            _adjacency["data"] = table
             _adjacency["frozen"] = frozen
             _adjacency["generation"] = int(_adjacency.get("generation", 0)) + 1
             return frozen

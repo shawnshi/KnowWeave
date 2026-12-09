@@ -29,11 +29,12 @@ impl MarkdownBlock {
 
 /// 清洗 claim 文本中的 Wikilink 与 Typed Link，使其变成纯文本
 pub fn clean_claim_text(raw: &str, limit: usize) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().min(limit * 4));
     let mut idx = 0usize;
+    let mut char_count = 0usize;
     let bytes = raw.as_bytes();
 
-    while idx < raw.len() {
+    while idx < raw.len() && char_count < limit {
         if bytes[idx] == b'[' && raw[idx..].starts_with("[[") {
             let after_open = idx + 2;
             if let Some(close_rel) = raw[after_open..].find("]]") {
@@ -43,27 +44,24 @@ pub fn clean_claim_text(raw: &str, limit: usize) -> String {
                         Some(pipe_idx) => &inner[pipe_idx + 1..],
                         None => inner,
                     };
-                    out.push_str(text_to_use);
-                    idx = after_open + close_rel + 2;
-                    if out.chars().count() >= limit {
-                        break;
+                    for ch in text_to_use.chars() {
+                        if char_count >= limit {
+                            break;
+                        }
+                        out.push(ch);
+                        char_count += 1;
                     }
+                    idx = after_open + close_rel + 2;
                     continue;
                 }
             }
         }
         let ch = raw[idx..].chars().next().unwrap();
         out.push(ch);
+        char_count += 1;
         idx += ch.len_utf8();
-        if out.chars().count() >= limit {
-            break;
-        }
     }
-    if out.chars().count() > limit {
-        out.chars().take(limit).collect()
-    } else {
-        out
-    }
+    out
 }
 
 /// 快速分割 Frontmatter 与 Body

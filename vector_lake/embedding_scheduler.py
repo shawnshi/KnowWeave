@@ -1163,11 +1163,12 @@ def embedding_backfill(
                     values_list = _request_embeddings(
                         None, contents, batch_tokens, config, limiter, budget_seconds=budget_seconds
                     )
-                    for item, values in zip(batch, values_list, strict=True):
-                        db_store.upsert_embedding(
-                            item["node_key"], values, content_digest=item["content_digest"]
-                        )
-                        plan["embedded"] += 1
+                    with db_store.transaction():
+                        for item, values in zip(batch, values_list, strict=True):
+                            db_store.upsert_embedding(
+                                item["node_key"], values, content_digest=item["content_digest"]
+                            )
+                            plan["embedded"] += 1
                     consecutive_failures = 0
                 except Exception as exc:
                     last_error = str(exc)[:500]

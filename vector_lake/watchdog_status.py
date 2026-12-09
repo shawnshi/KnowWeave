@@ -67,18 +67,14 @@ def reset_components() -> None:
                 except Exception:
                     pass
 
-def write_status(
-    state: str,
-    task_queue_size: int,
-    index_queue_size: int,
-    current_action: str = "",
-    last_error: str = "",
-    component: str = "watchdog",
-):
+def write_status_batch(updates: list[dict]):
+    """Atomically merge multiple component status updates in a single write."""
+    if not updates:
+        return
     status_file = get_status_file()
     status_file.parent.mkdir(parents=True, exist_ok=True)
     temp_file = status_file.with_name(f".watchdog_status_{uuid.uuid4().hex}.tmp")
-    
+
     with _status_lock:
         for attempt in range(5):
             try:
@@ -90,18 +86,20 @@ def write_status(
                         existing = {}
                 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 components = dict(existing.get("components") or {})
-                components[component] = {
-                    "status": state,
-                    "task_queue_size": task_queue_size,
-                    "index_queue_size": index_queue_size,
-                    "current_action": current_action,
-                    "last_error": last_error,
-                    "updated_at": now,
-                }
-                # ``recovering`` is a self-healing state (a cooldown after transient
-                # failures) and must not read as a fault: a transient database-lock loss
-                # used to make the whole daemon report ``halted``, which both health
-                # surfaces treat as unhealthy, while it recovered by itself.
+                last_task_q = 0
+                last_index_q = 0
+                for item in updates:
+                    comp = str(item.get("component") or "watchdog")
+                    last_task_q = int(item.get("task_queue_size", 0))
+                    last_index_q = int(item.get("index_queue_size", 0))
+                    components[comp] = {
+                        "status": item["state"],
+                        "task_queue_size": last_task_q,
+                        "index_queue_size": last_index_q,
+                        "current_action": item.get("current_action", ""),
+                        "last_error": item.get("last_error", ""),
+                        "updated_at": now,
+                    }
                 priority = {"halted": 4, "error": 3, "recovering": 2, "processing": 1, "idle": 0}
                 aggregate = max(
                     components.values(),
@@ -109,8 +107,8 @@ def write_status(
                 )
                 data = {
                     "status": aggregate.get("status", "idle"),
-                    "task_queue_size": task_queue_size,
-                    "index_queue_size": index_queue_size,
+                    "task_queue_size": last_task_q,
+                    "index_queue_size": last_index_q,
                     "current_action": aggregate.get("current_action", ""),
                     "last_error": aggregate.get("last_error", ""),
                     "updated_at": now,
@@ -138,3 +136,23 @@ def write_status(
                         temp_file.unlink()
                     except Exception:
                         pass
+
+
+def write_status(
+    state: str,
+    task_queue_size: int,
+    index_queue_size: int,
+    current_action: str = "",
+    last_error: str = "",
+    component: str = "watchdog",
+):
+    write_status_batch([
+        {
+            "state": state,
+            "task_queue_size": task_queue_size,
+            "index_queue_size": index_queue_size,
+            "current_action": current_action,
+            "last_error": last_error,
+            "component": component,
+        }
+    ])

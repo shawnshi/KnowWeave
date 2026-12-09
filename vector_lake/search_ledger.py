@@ -16,10 +16,12 @@ not grow without limit.  One generation is rotated aside at ``MAX_BYTES``, so th
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
 import os
+import queue
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,10 +37,16 @@ LEDGER_FILENAME = "search_ledger.jsonl"
 MAX_BYTES = 2 * 1024 * 1024
 _WRITE_LOCK = threading.RLock()
 _SKIPPED_WRITES = 0
+_ASYNC_QUEUE_MAX = 256
+_ASYNC_LOCK = threading.Lock()
+_PENDING_COND = threading.Condition(_ASYNC_LOCK)
+_ASYNC_QUEUE: queue.Queue[tuple[Path, str]] | None = None
+_ASYNC_WORKER: threading.Thread | None = None
+_PENDING_COUNT = 0
 
 
 def observation_status() -> dict:
-    return {'skipped_writes': _SKIPPED_WRITES}
+    return {'skipped_writes': _SKIPPED_WRITES, 'pending_writes': _PENDING_COUNT}
 
 
 def ledger_path() -> Path:
@@ -48,6 +56,85 @@ def ledger_path() -> Path:
 def enabled() -> bool:
     """On by default; ``VECTOR_LAKE_SEARCH_LEDGER=0`` turns it off."""
     return os.environ.get("VECTOR_LAKE_SEARCH_LEDGER", "1").strip() != "0"
+
+
+def async_enabled() -> bool:
+    """Async buffered ledger writes are opt-in via ``VECTOR_LAKE_SEARCH_LEDGER_ASYNC=1``."""
+    raw = os.environ.get("VECTOR_LAKE_SEARCH_LEDGER_ASYNC", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _write_batch(path: Path, lines: list[str]) -> bool:
+    global _SKIPPED_WRITES
+    if not lines:
+        return True
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not _WRITE_LOCK.acquire(timeout=0.25):
+            raise TimeoutError('Ledger process writer budget exhausted')
+        try:
+            with FileLock(str(path) + '.lock', timeout=0.25):
+                _rotate(path)
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.writelines(lines)
+            return True
+        finally:
+            _WRITE_LOCK.release()
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        _SKIPPED_WRITES += len(lines)
+        log.debug("search ledger write skipped: %s", type(exc).__name__)
+        return False
+
+
+def _async_worker_loop(q: queue.Queue[tuple[Path, str]]) -> None:
+    global _PENDING_COUNT
+    while True:
+        first_path, first_line = q.get()
+        batch: list[tuple[Path, str]] = [(first_path, first_line)]
+        while len(batch) < 64:
+            try:
+                batch.append(q.get_nowait())
+            except queue.Empty:
+                break
+        grouped: dict[Path, list[str]] = {}
+        for p, ln in batch:
+            grouped.setdefault(p, []).append(ln)
+        for p, lines in grouped.items():
+            _write_batch(p, lines)
+        with _ASYNC_LOCK:
+            _PENDING_COUNT = max(0, _PENDING_COUNT - len(batch))
+            if _PENDING_COUNT == 0:
+                _PENDING_COND.notify_all()
+
+
+def _ensure_async_queue() -> queue.Queue[tuple[Path, str]]:
+    global _ASYNC_QUEUE, _ASYNC_WORKER
+    with _ASYNC_LOCK:
+        if _ASYNC_QUEUE is None:
+            _ASYNC_QUEUE = queue.Queue(maxsize=_ASYNC_QUEUE_MAX)
+        if _ASYNC_WORKER is None or not _ASYNC_WORKER.is_alive():
+            _ASYNC_WORKER = threading.Thread(
+                target=_async_worker_loop,
+                args=(_ASYNC_QUEUE,),
+                name="search-ledger-writer",
+                daemon=True,
+            )
+            _ASYNC_WORKER.start()
+        return _ASYNC_QUEUE
+
+
+def flush(timeout: float = 2.0) -> bool:
+    """Wait up to ``timeout`` seconds for buffered async ledger writes to reach disk."""
+    with _ASYNC_LOCK:
+        if _PENDING_COUNT == 0:
+            return True
+        return _PENDING_COND.wait_for(
+            lambda: _PENDING_COUNT == 0,
+            timeout=max(0.0, float(timeout)),
+        )
+
+
+atexit.register(flush)
 
 
 def query_digest(query: str) -> str:
@@ -93,7 +180,7 @@ def record(
     The eval harness recorded both in its run config; production did not -- measured 2026-09-25:
     903 entries, ``fusion`` null in all of them.
     """
-    global _SKIPPED_WRITES
+    global _SKIPPED_WRITES, _PENDING_COUNT
     if not enabled():
         return
     try:
@@ -115,7 +202,6 @@ def record(
                 if key in selectors
             }
         if index_generation is not None:
-            import hashlib
             entry["index_generation"] = hashlib.sha256(index_generation.encode()).hexdigest()[:16]
         if configuration is not None:
             entry["configuration"] = {
@@ -151,16 +237,18 @@ def record(
             entry["error"] = str(error)
 
         path = ledger_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not _WRITE_LOCK.acquire(timeout=0.25):
-            raise TimeoutError('Ledger process writer budget exhausted')
-        try:
-            with FileLock(str(path) + '.lock', timeout=0.1):
-                _rotate(path)
-                with open(path, "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        finally:
-            _WRITE_LOCK.release()
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        if async_enabled():
+            q = _ensure_async_queue()
+            with _ASYNC_LOCK:
+                try:
+                    q.put_nowait((path, line))
+                except queue.Full:
+                    _SKIPPED_WRITES += 1
+                    return
+                _PENDING_COUNT += 1
+            return
+        _write_batch(path, [line])
     except Exception as exc:  # noqa: BLE001 - see the docstring
         _SKIPPED_WRITES += 1
         log.debug("search ledger write skipped: %s", type(exc).__name__)
@@ -168,6 +256,7 @@ def record(
 
 def entries(limit: int = 0) -> list[dict]:
     """The most recent entries, oldest first.  Read-only; used by ``doctor`` and the harness."""
+    flush()
     path = ledger_path()
     if not path.exists():
         return []

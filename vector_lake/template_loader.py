@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from vector_lake import get_extension_root
 
 
 _VARIABLE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+_TEMPLATE_LOCK = threading.Lock()
+_TEMPLATE_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
 
 
 def read_template(name: str, *, root: Path | None = None) -> str:
@@ -19,7 +22,17 @@ def read_template(name: str, *, root: Path | None = None) -> str:
     path = (directory / relative).resolve()
     if not path.is_relative_to(directory):
         raise ValueError(f"template path escapes templates: {name!r}")
-    return path.read_text(encoding="utf-8")
+    st = path.stat()
+    stamp = (st.st_mtime_ns, st.st_size)
+    cache_key = str(path)
+    with _TEMPLATE_LOCK:
+        cached = _TEMPLATE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+    text = path.read_text(encoding="utf-8")
+    with _TEMPLATE_LOCK:
+        _TEMPLATE_CACHE[cache_key] = (stamp, text)
+    return text
 
 
 def render_template_text(template: str, /, **values: object) -> str:

@@ -49,6 +49,40 @@ DEFAULT_SHORTLIST = 256
 DEFAULT_FUSION_MODES = ("auto", "ram", "two_stage", "legacy")
 DEFAULT_RAM_SHORTLIST = 64
 _VIEWS = threading.local()
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[tuple, dict | None] = {}
+_STATUS_CACHE_LIMIT = 16
+
+
+def invalidate_status_cache() -> None:
+    """Clear the cached two-stage status snapshot."""
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.clear()
+
+
+def _status_cache_key(conn: sqlite3.Connection) -> tuple | None:
+    if conn.in_transaction:
+        try:
+            if not bool(conn.execute("PRAGMA query_only").fetchone()[0]):
+                return None
+        except sqlite3.Error:
+            return None
+    try:
+        db_path = ""
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main":
+                db_path = str(row[2] or "")
+                break
+        if not db_path:
+            return None
+        dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        tc = int(conn.total_changes)
+        sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        from vector_lake import scoped_retrieval_index
+        vec_rev = scoped_retrieval_index.vector_revision(conn)
+        return (db_path, dv, tc, sv, vec_rev)
+    except sqlite3.Error:
+        return None
 
 
 def _reset_views_after_fork() -> None:
@@ -131,45 +165,57 @@ def status(conn: sqlite3.Connection) -> dict | None:
     Unavailable is a first-class answer: a missing, half-built, drifted or dimension-mismatched
     shadow falls back to the legacy scan instead of answering from stale vectors.
     """
+    cache_key = _status_cache_key(conn)
+    if cache_key is not None:
+        with _STATUS_CACHE_LOCK:
+            if cache_key in _STATUS_CACHE:
+                cached = _STATUS_CACHE[cache_key]
+                return dict(cached) if cached is not None else None
+
+    res: dict | None = None
     for name in (FLOAT_TABLE, BITS_TABLE, META_TABLE):
         if not _table_exists(conn, name):
-            return None
-    meta = conn.execute(
-        f"SELECT model, dimension, row_count, shortlist, written_at FROM {META_TABLE} WHERE id = 1"
-    ).fetchone()
-    if not meta:
-        return None
-    model, dimension, row_count, shortlist, written_at = meta
-    projected_model, projected_dim = _dimension(conn)
-    if projected_model != model or projected_dim != dimension:
-        return None
-    counts = {
-        "float": int(conn.execute(f"SELECT COUNT(*) FROM {FLOAT_TABLE}").fetchone()[0]),
-        "bits": int(conn.execute(f"SELECT COUNT(*) FROM {BITS_TABLE}").fetchone()[0]),
-        "live": int(conn.execute("SELECT COUNT(*) FROM vec_embeddings").fetchone()[0]),
-    }
-    # ``mirror_write``/``mirror_delete`` keep the shadow in step with the live table, so the
-    # invariant is that the three agree now -- not that they equal the count captured at build
-    # time, which any legitimate write after the build would break.
-    if len(set(counts.values())) != 1:
-        return None
-    drift = conn.execute(
-        f"SELECT 1 FROM vec_embeddings e "
-        f"LEFT JOIN {FLOAT_TABLE} f ON f.page_key = e.page_key "
-        f"WHERE f.page_key IS NULL LIMIT 1"
-    ).fetchone()
-    if drift is not None:
-        return None
-    from vector_lake import scoped_retrieval_index
-    return {
-        "model": model,
-        "dimension": dimension,
-        "vector_revision": scoped_retrieval_index.vector_revision(conn),
-        "row_count": counts["live"],
-        "built_row_count": row_count,
-        "shortlist": int(shortlist or DEFAULT_SHORTLIST),
-        "written_at": written_at,
-    }
+            break
+    else:
+        meta = conn.execute(
+            f"SELECT model, dimension, row_count, shortlist, written_at FROM {META_TABLE} WHERE id = 1"
+        ).fetchone()
+        if meta:
+            model, dimension, row_count, shortlist, written_at = meta
+            projected_model, projected_dim = _dimension(conn)
+            if projected_model == model and projected_dim == dimension:
+                counts = {
+                    "float": int(conn.execute(f"SELECT COUNT(*) FROM {FLOAT_TABLE}").fetchone()[0]),
+                    "bits": int(conn.execute(f"SELECT COUNT(*) FROM {BITS_TABLE}").fetchone()[0]),
+                    "live": int(conn.execute("SELECT COUNT(*) FROM vec_embeddings").fetchone()[0]),
+                }
+                # ``mirror_write``/``mirror_delete`` keep the shadow in step with the live table, so the
+                # invariant is that the three agree now -- not that they equal the count captured at build
+                # time, which any legitimate write after the build would break.
+                if len(set(counts.values())) == 1:
+                    drift = conn.execute(
+                        f"SELECT 1 FROM vec_embeddings e "
+                        f"LEFT JOIN {FLOAT_TABLE} f ON f.page_key = e.page_key "
+                        f"WHERE f.page_key IS NULL LIMIT 1"
+                    ).fetchone()
+                    if drift is None:
+                        from vector_lake import scoped_retrieval_index
+                        res = {
+                            "model": model,
+                            "dimension": dimension,
+                            "vector_revision": scoped_retrieval_index.vector_revision(conn),
+                            "row_count": counts["live"],
+                            "built_row_count": row_count,
+                            "shortlist": int(shortlist or DEFAULT_SHORTLIST),
+                            "written_at": written_at,
+                        }
+
+    if cache_key is not None:
+        with _STATUS_CACHE_LOCK:
+            if len(_STATUS_CACHE) >= _STATUS_CACHE_LIMIT:
+                _STATUS_CACHE.clear()
+            _STATUS_CACHE[cache_key] = dict(res) if res is not None else None
+    return res
 
 
 def build(conn: sqlite3.Connection, *, shortlist: int = DEFAULT_SHORTLIST) -> dict:
@@ -200,6 +246,7 @@ def build(conn: sqlite3.Connection, *, shortlist: int = DEFAULT_SHORTLIST) -> di
         " written_at = excluded.written_at",
         (model, dimension, row_count, int(shortlist)),
     )
+    invalidate_status_cache()
     return {"row_count": row_count, "model": model, "dimension": dimension, "shortlist": shortlist}
 
 
@@ -353,6 +400,11 @@ def rerank_keys(
     return [(row[0], float(row[1])) for row in rows]
 
 
+def _ram_direct_score_enabled() -> bool:
+    raw = os.environ.get("VECTOR_LAKE_RAM_DIRECT_SCORE", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def search(
     conn: sqlite3.Connection,
     query_blob: bytes,
@@ -373,6 +425,13 @@ def search(
                 " WHERE embedding MATCH ? AND k = ? ORDER BY distance", (query_blob, limit)
             ).fetchall()
             return [(row[0], float(row[1])) for row in rows]
+        if (
+            view.backend == "ram"
+            and view.lease is not None
+            and _ram_direct_score_enabled()
+            and hasattr(view.lease, "shortlist_with_scores")
+        ):
+            return view.lease.shortlist_with_scores(query_blob, limit)
         floor = DEFAULT_RAM_SHORTLIST if view.backend == "ram" else int(
             view.state.get("shortlist") or DEFAULT_SHORTLIST
         )
@@ -406,6 +465,7 @@ def rebuild_report(dry_run: bool = True, shortlist: int = DEFAULT_SHORTLIST) -> 
         info = build(conn, shortlist=shortlist)
     elapsed = time.perf_counter() - started
     after = status(conn)
+    invalidate_status_cache()
     return (
         f"Rebuilt shadow index: {info['row_count']} vectors in {elapsed:.1f}s "
         f"(projection {info['model']}/{info['dimension']}, shortlist {info['shortlist']}); "
@@ -432,6 +492,7 @@ def mirror_write(conn: sqlite3.Connection, page_key: str, query_blob: bytes) -> 
             " VALUES (?, vec_quantize_binary(vec_f32(?)))",
             (str(page_key), query_blob),
         )
+    invalidate_status_cache()
 
 
 def mirror_delete(conn: sqlite3.Connection, page_keys) -> None:
@@ -442,3 +503,4 @@ def mirror_delete(conn: sqlite3.Connection, page_keys) -> None:
     conn.executemany(f"DELETE FROM {FLOAT_TABLE} WHERE page_key = ?", keys)
     if _table_exists(conn, BITS_TABLE):
         conn.executemany(f"DELETE FROM {BITS_TABLE} WHERE page_key = ?", keys)
+    invalidate_status_cache()

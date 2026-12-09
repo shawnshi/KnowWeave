@@ -1,13 +1,15 @@
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
 
-const SNAPSHOT_MAGIC: &[u8; 4] = b"VLKB";
+const SNAPSHOT_MAGIC: &[u8; 4] = b"VLK2";
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn fnv1a_64(chunks: &[&[u8]]) -> u64 {
@@ -19,6 +21,56 @@ pub fn fnv1a_64(chunks: &[&[u8]]) -> u64 {
         }
     }
     hash
+}
+
+#[inline]
+pub fn fast_checksum_64(chunks: &[&[u8]]) -> u64 {
+    const P0: u64 = 0x9E37_79B1_85EB_CA87;
+    const P1: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P2: u64 = 0x1656_67B1_9E37_79F9;
+    const P3: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P4: u64 = 0x27D4_EB2F_1656_67C5;
+
+    let mut h0: u64 = 0xCBF2_9CE4_8422_2325 ^ P0;
+    let mut h1: u64 = 0x9E37_79B9_7F4A_7C15 ^ P1;
+    let mut h2: u64 = 0xD1B5_4A32_D192_ED03 ^ P2;
+    let mut h3: u64 = 0x94D0_49BB_1331_11EB ^ P3;
+    let mut total_len: u64 = 0;
+
+    for &chunk in chunks {
+        total_len = total_len.wrapping_add(chunk.len() as u64);
+        let mut blocks = chunk.chunks_exact(32);
+        for blk in &mut blocks {
+            let w0 = u64::from_le_bytes(blk[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(blk[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(blk[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(blk[24..32].try_into().unwrap());
+            h0 = (h0 ^ w0).wrapping_mul(P0).rotate_left(27);
+            h1 = (h1 ^ w1).wrapping_mul(P1).rotate_left(27);
+            h2 = (h2 ^ w2).wrapping_mul(P2).rotate_left(27);
+            h3 = (h3 ^ w3).wrapping_mul(P3).rotate_left(27);
+        }
+        let rem = blocks.remainder();
+        let mut words = rem.chunks_exact(8);
+        for wbytes in &mut words {
+            let w = u64::from_le_bytes(wbytes.try_into().unwrap());
+            h0 = (h0 ^ w).wrapping_mul(P4).rotate_left(31);
+        }
+        for &byte in words.remainder() {
+            h1 = (h1 ^ byte as u64).wrapping_mul(0x100_0000_01B3).rotate_left(11);
+        }
+    }
+
+    let mut hash = h0
+        ^ h1.rotate_left(12)
+        ^ h2.rotate_left(23)
+        ^ h3.rotate_left(37)
+        ^ total_len;
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^ (hash >> 31)
 }
 
 pub struct BinWriter {
@@ -105,6 +157,7 @@ impl BinWriter {
     }
 
     pub fn write_vec_u16(&mut self, items: &[u16]) {
+        self.buf.reserve(4 + items.len() * std::mem::size_of::<u16>());
         self.write_u32(items.len() as u32);
         for &item in items {
             self.write_u16(item);
@@ -112,6 +165,7 @@ impl BinWriter {
     }
 
     pub fn write_vec_u32(&mut self, items: &[u32]) {
+        self.buf.reserve(4 + items.len() * std::mem::size_of::<u32>());
         self.write_u32(items.len() as u32);
         for &item in items {
             self.write_u32(item);
@@ -119,6 +173,7 @@ impl BinWriter {
     }
 
     pub fn write_vec_i64(&mut self, items: &[i64]) {
+        self.buf.reserve(4 + items.len() * std::mem::size_of::<i64>());
         self.write_u32(items.len() as u32);
         for &item in items {
             self.write_i64(item);
@@ -126,6 +181,7 @@ impl BinWriter {
     }
 
     pub fn write_vec_f64(&mut self, items: &[f64]) {
+        self.buf.reserve(4 + items.len() * std::mem::size_of::<f64>());
         self.write_u32(items.len() as u32);
         for &item in items {
             self.write_f64(item);
@@ -241,54 +297,46 @@ impl<'a> BinReader<'a> {
 
     pub fn read_vec_u16(&mut self) -> Option<Vec<u16>> {
         let count = self.read_u32()? as usize;
-        let _ = count.checked_mul(2)?;
-        if count * 2 > self.data.len() - self.pos {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.read_u16()?);
-        }
-        Some(out)
+        let byte_len = count.checked_mul(2)?;
+        let raw = self.take(byte_len)?;
+        Some(
+            raw.chunks_exact(2)
+                .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
     }
 
     pub fn read_vec_u32(&mut self) -> Option<Vec<u32>> {
         let count = self.read_u32()? as usize;
-        let _ = count.checked_mul(4)?;
-        if count * 4 > self.data.len() - self.pos {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.read_u32()?);
-        }
-        Some(out)
+        let byte_len = count.checked_mul(4)?;
+        let raw = self.take(byte_len)?;
+        Some(
+            raw.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
     }
 
     pub fn read_vec_i64(&mut self) -> Option<Vec<i64>> {
         let count = self.read_u32()? as usize;
-        let _ = count.checked_mul(8)?;
-        if count * 8 > self.data.len() - self.pos {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.read_i64()?);
-        }
-        Some(out)
+        let byte_len = count.checked_mul(8)?;
+        let raw = self.take(byte_len)?;
+        Some(
+            raw.chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
     }
 
     pub fn read_vec_f64(&mut self) -> Option<Vec<f64>> {
         let count = self.read_u32()? as usize;
-        let _ = count.checked_mul(8)?;
-        if count * 8 > self.data.len() - self.pos {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.read_f64()?);
-        }
-        Some(out)
+        let byte_len = count.checked_mul(8)?;
+        let raw = self.take(byte_len)?;
+        Some(
+            raw.chunks_exact(8)
+                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
     }
 }
 
@@ -297,29 +345,32 @@ pub fn write_snapshot(path_str: &str, version: u32, stamp: &[u8], payload: &[u8]
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| PyOSError::new_err(e.to_string()))?;
     }
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("snap"),
-        std::process::id()
+        std::process::id(),
+        nonce,
     );
     let tmp_path = path.with_file_name(tmp_name);
 
     let ver_bytes = version.to_le_bytes();
     let stamp_len = (stamp.len() as u32).to_le_bytes();
     let payload_len = (payload.len() as u32).to_le_bytes();
-    let checksum = fnv1a_64(&[&ver_bytes, &stamp_len, stamp, &payload_len, payload]).to_le_bytes();
+    let checksum = fast_checksum_64(&[&ver_bytes, &stamp_len, stamp, &payload_len, payload]).to_le_bytes();
 
     {
-        let mut file = fs::File::create(&tmp_path).map_err(|e| PyOSError::new_err(e.to_string()))?;
-        let res = file
+        let file = fs::File::create(&tmp_path).map_err(|e| PyOSError::new_err(e.to_string()))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let res = writer
             .write_all(SNAPSHOT_MAGIC)
-            .and_then(|_| file.write_all(&ver_bytes))
-            .and_then(|_| file.write_all(&stamp_len))
-            .and_then(|_| file.write_all(stamp))
-            .and_then(|_| file.write_all(&payload_len))
-            .and_then(|_| file.write_all(payload))
-            .and_then(|_| file.write_all(&checksum))
-            .and_then(|_| file.sync_all());
+            .and_then(|_| writer.write_all(&ver_bytes))
+            .and_then(|_| writer.write_all(&stamp_len))
+            .and_then(|_| writer.write_all(stamp))
+            .and_then(|_| writer.write_all(&payload_len))
+            .and_then(|_| writer.write_all(payload))
+            .and_then(|_| writer.write_all(&checksum))
+            .and_then(|_| writer.flush());
         if let Err(err) = res {
             let _ = fs::remove_file(&tmp_path);
             return Err(PyOSError::new_err(err.to_string()));
@@ -342,45 +393,61 @@ pub fn write_snapshot(path_str: &str, version: u32, stamp: &[u8], payload: &[u8]
 }
 
 pub fn read_snapshot(path_str: &str, expected_version: u32, expected_stamp: &[u8]) -> Option<Vec<u8>> {
-    let raw = fs::read(path_str).ok()?;
-    if raw.len() < 4 + 4 + 4 + 4 + 8 {
+    let mut file = fs::File::open(path_str).ok()?;
+    let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if file_len < 4 + 4 + 4 + 4 + 8 {
         return None;
     }
-    if &raw[0..4] != SNAPSHOT_MAGIC {
+
+    let mut hdr = [0u8; 12];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != SNAPSHOT_MAGIC {
         return None;
     }
-    let version = u32::from_le_bytes(raw[4..8].try_into().ok()?);
-    if version != expected_version {
+    let ver_bytes: [u8; 4] = hdr[4..8].try_into().ok()?;
+    if u32::from_le_bytes(ver_bytes) != expected_version {
         return None;
     }
-    let stamp_len = u32::from_le_bytes(raw[8..12].try_into().ok()?) as usize;
-    let stamp_end = 12usize.checked_add(stamp_len)?;
-    if stamp_end.checked_add(4 + 8)? > raw.len() {
+    let stamp_len_bytes: [u8; 4] = hdr[8..12].try_into().ok()?;
+    let stamp_len = u32::from_le_bytes(stamp_len_bytes) as usize;
+    if stamp_len != expected_stamp.len() {
         return None;
     }
-    let stamp = &raw[12..stamp_end];
-    if stamp != expected_stamp {
+    let payload_hdr_pos = 12usize.checked_add(stamp_len)?;
+    if payload_hdr_pos.checked_add(4 + 8)? > file_len {
         return None;
     }
-    let payload_len = u32::from_le_bytes(raw[stamp_end..stamp_end + 4].try_into().ok()?) as usize;
-    let payload_start = stamp_end + 4;
-    let payload_end = payload_start.checked_add(payload_len)?;
-    if payload_end.checked_add(8)? != raw.len() {
+
+    let mut stamp = vec![0u8; stamp_len];
+    file.read_exact(&mut stamp).ok()?;
+    if stamp.as_slice() != expected_stamp {
         return None;
     }
-    let payload = &raw[payload_start..payload_end];
-    let stored_sum = u64::from_le_bytes(raw[payload_end..payload_end + 8].try_into().ok()?);
-    let computed_sum = fnv1a_64(&[
-        &raw[4..8],
-        &raw[8..12],
-        stamp,
-        &raw[stamp_end..payload_start],
-        payload,
+
+    let mut payload_len_bytes = [0u8; 4];
+    file.read_exact(&mut payload_len_bytes).ok()?;
+    let payload_len = u32::from_le_bytes(payload_len_bytes) as usize;
+    let payload_end = payload_hdr_pos.checked_add(4)?.checked_add(payload_len)?;
+    if payload_end.checked_add(8)? != file_len {
+        return None;
+    }
+
+    let mut payload = vec![0u8; payload_len];
+    file.read_exact(&mut payload).ok()?;
+    let mut sum_bytes = [0u8; 8];
+    file.read_exact(&mut sum_bytes).ok()?;
+    let stored_sum = u64::from_le_bytes(sum_bytes);
+    let computed_sum = fast_checksum_64(&[
+        &ver_bytes,
+        &stamp_len_bytes,
+        &stamp,
+        &payload_len_bytes,
+        &payload,
     ]);
     if stored_sum != computed_sum {
         return None;
     }
-    Some(payload.to_vec())
+    Some(payload)
 }
 
 const SHA256_K: [u32; 64] = [
@@ -394,55 +461,64 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[inline]
+fn sha256_compress(h: &mut [u32; 8], w: &mut [u32; 64], block: &[u8]) {
+    for (i, chunk) in block.chunks_exact(4).enumerate() {
+        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
 pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
     let mut w = [0u32; 64];
-    for block in msg.chunks_exact(64) {
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for block in chunks {
+        sha256_compress(&mut h, &mut w, block);
+    }
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    let rem_len = rem.len();
+    tail[..rem_len].copy_from_slice(rem);
+    tail[rem_len] = 0x80;
+    let total_tail = if rem_len < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    for block in tail[..total_tail].chunks_exact(64) {
+        sha256_compress(&mut h, &mut w, block);
     }
 
     let mut out = [0u8; 32];
