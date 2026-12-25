@@ -86,7 +86,9 @@ Usage Examples:
     search_parser = subparsers.add_parser("search", help="[SEARCH] CJK-aware search with graph expansion.")
     search_parser.add_argument("query", help="Semantic query string.")
     search_parser.add_argument("--top_k", type=int, default=5, help="Number of results (default: 5).")
-    search_parser.add_argument("--domain", type=str, required=True, help="Exact authorized domain; General is not all domains.")
+    search_parser.add_argument("--domain", type=str, default="", help="Exact authorized domain; General is not all domains.")
+    search_parser.add_argument("--domains", nargs="+", default=None, help="Explicit list of up to 8 domains for federated RRF search.")
+    search_parser.add_argument("--filter-expr", type=str, default="", help="Optional safe metadata filter expression (page mode).")
     search_parser.add_argument("--allow-external-embedding", action="store_true", help="Permit sending this query to the embedding provider.")
     search_parser.add_argument("--cluster", type=str, default=None, help="Filter by topic cluster.")
     search_parser.add_argument("--include-history", action="store_true", help="Bypass temporal invalidation to search deprecated facts.")
@@ -164,12 +166,71 @@ Usage Examples:
     wiki_restore_parser.add_argument("--limit", type=int, default=10, help="Maximum number of canonical-only pages to restore.")
 
     review_parser = subparsers.add_parser("review", help="[REVIEW] Inspect and resolve the unified legacy/governance review surface.")
-    review_parser.add_argument("action", nargs="?", default="list", choices=["list", "resolve", "ground"], help="Action: 'list' (default), 'resolve', or 'ground'.")
+    review_parser.add_argument("action", nargs="?", default="list", choices=["list", "resolve", "ground", "name_community", "archive"], help="Action: 'list' (default), 'resolve', 'ground', 'name_community', or 'archive'.")
     review_parser.add_argument("index", nargs="?", default="-1", help="Index or item_id of review item to resolve (for 'resolve' action).")
     review_parser.add_argument("--resolution", type=str, default="skip", help="Resolution type: 'skip', 'create', 'merge', 'acknowledge' (default: skip).")
+    review_parser.add_argument("--manifest-json", type=str, default="", help="Optional JSON change_manifest for 'resolve' action.")
+    review_parser.add_argument("--apply", action="store_true", help="Persist archival changes for 'archive' action (default: dry-run).")
+    review_parser.add_argument("--limit", type=int, default=5000, help="Maximum terminal items to archive per run (default: 5000).")
 
     subparsers.add_parser("audit-graph", help="[AUDIT-GRAPH] Synthesize graph topology insights into the unified review surface.")
     subparsers.add_parser("doctor", help="[DOCTOR] Validate runtime dependencies and filesystem layout.")
+
+    init_parser = subparsers.add_parser("init", help="[LIFECYCLE] Initialize a fresh KnowWeave workspace with BOM-less config.json.")
+    init_parser.add_argument("--memory-dir", required=True, help="Target MEMORY root directory.")
+    init_parser.add_argument("--backend", choices=["pi", "gemini", "codex", "agy"], default="agy", help="Ingest model CLI backend (default: agy).")
+    init_parser.add_argument("--profile", choices=["readonly", "local-standard", "daemon-strict"], default="local-standard", help="Configuration profile (default: local-standard).")
+    init_parser.add_argument("--config", default=None, help="Optional explicit config.json output path.")
+    init_parser.add_argument("--force", action="store_true", help="Overwrite existing config.json and starter purpose.md.")
+
+    status_parser = subparsers.add_parser("status", help="[LIFECYCLE] Unified read-only runtime, projection, and governance status.")
+    status_parser.add_argument("--json", action="store_true", help="Output structured JSON status.")
+
+    up_parser = subparsers.add_parser("up", help="[LIFECYCLE] Apply profile defaults and launch unified foreground watchdog supervision.")
+    up_parser.add_argument("--profile", choices=["readonly", "local-standard", "daemon-strict"], default="local-standard", help="Configuration profile (default: local-standard).")
+    up_parser.add_argument("--no-runner", action="store_true", help="Disable automatic ingest runner supervision.")
+    up_parser.add_argument("--dry-run", action="store_true", help="Print resolved profile configuration and readiness without starting daemon.")
+
+    subparsers.add_parser("export-graph", help="[MAINTENANCE] Explicitly export index.json and claim_topology.json from canonical SQLite.")
+
+    compact_parser = subparsers.add_parser("compact-storage", help="[MAINTENANCE] Audit or safely compact SQLite storage (creates verified backup before --apply).")
+    compact_parser.add_argument("--apply", action="store_true", help="Apply compaction after creating a verified backup (default: dry-run).")
+    compact_parser.add_argument("--prune-outbox-days", type=int, default=30, help="Clear payload_text on completed/superseded outbox rows older than N days.")
+    compact_parser.add_argument("--no-archive-governance", action="store_true", help="Skip archiving terminal governance_queue rows.")
+    compact_parser.add_argument("--no-normalize-memory-status", action="store_true", help="Skip normalizing lowercase 'active' memory statuses.")
+    compact_parser.add_argument("--vacuum", action="store_true", help="Run SQLite VACUUM to reclaim freelist pages on disk.")
+    compact_parser.add_argument("--json", action="store_true", help="Output structured JSON report.")
+
+    ontology_parser = subparsers.add_parser("ontology", help="[ONTOLOGY] Validate or export the declarative ontology registry (ontology.yaml).")
+    ontology_parser.add_argument("--validate", action="store_true", help="Validate the active or default ontology.")
+    ontology_parser.add_argument("--export-default", default="", metavar="PATH", help="Write the built-in default ontology YAML to PATH.")
+    ontology_parser.add_argument("--overwrite", action="store_true", help="Allow overwriting target file with --export-default.")
+    ontology_parser.add_argument("--json", action="store_true", help="Output structured JSON report.")
+
+    convert_parser = subparsers.add_parser("convert-source", help="[INGEST] Convert a raw PDF/DOCX/XLSX/CSV/HTML file to layout-anchored Markdown.")
+    convert_parser.add_argument("raw_path", help="Raw source path (relative to MEMORY/raw or absolute).")
+    convert_parser.add_argument("--apply", action="store_true", help="Persist converted Markdown and document_locators rows (default: dry-run).")
+    convert_parser.add_argument("--json", action="store_true", help="Output structured JSON report.")
+
+    metrics_parser = subparsers.add_parser("metrics", help="[METRICS] Sync, detect contradictions, or run domain-scoped SQL queries on claim_metrics.")
+    metrics_parser.add_argument("--sync", action="store_true", help="Parse {Metric:...} claims into claim_metrics (dry-run unless --apply).")
+    metrics_parser.add_argument("--detect-contradictions", action="store_true", help="Detect conflicting metric claims across distinct sources (dry-run unless --apply).")
+    metrics_parser.add_argument("--apply", action="store_true", help="Persist sync/contradiction updates (default: dry-run).")
+    metrics_parser.add_argument("--domain", default="", help="Explicit authorized domain for query mode.")
+    metrics_parser.add_argument("--domains", nargs="+", default=None, help="Explicit authorized domain allowlist for query mode.")
+    metrics_parser.add_argument("--metric-key", default="", help="Filter by controlled metric key.")
+    metrics_parser.add_argument("--entity-key", default="", help="Filter by entity key.")
+    metrics_parser.add_argument("--period-from", default="", help="Lower period bound (YYYY / YYYY-MM / YYYY-Qn).")
+    metrics_parser.add_argument("--period-to", default="", help="Upper period bound (YYYY / YYYY-MM / YYYY-Qn).")
+    metrics_parser.add_argument("--agg", choices=["list", "sum", "avg", "min", "max", "count", "yoy"], default="list", help="Aggregation mode (default: list).")
+    metrics_parser.add_argument("--group-by", choices=["entity", "period", "domain", "metric"], default="entity", help="Group-by column for SQL aggregations.")
+    metrics_parser.add_argument("--limit", type=int, default=50, help="Maximum rows to return.")
+    metrics_parser.add_argument("--json", action="store_true", help="Output structured JSON report.")
+
+    bt_parser = subparsers.add_parser("bitemporal-backfill", help="[MAINTENANCE] Preview or backfill valid_to and om_relation_links for superseded operational memories.")
+    bt_parser.add_argument("--apply", action="store_true", help="Persist the backfill after creating a verified backup (default: dry-run).")
+    bt_parser.add_argument("--no-backup", action="store_true", help="Skip automatic verified backup creation with --apply.")
+    bt_parser.add_argument("--json", action="store_true", help="Output structured JSON report.")
 
     research_parser = subparsers.add_parser("research", help="[RESEARCH] Autonomously scan graph gaps and governance queue to formulate web research directives.")
     research_parser.add_argument("--dry-run", action="store_true", help="Preview the research queries without the SYSTEM DIRECTIVE execution hook.")
@@ -323,18 +384,24 @@ def main() -> int:
                     include_queued=not getattr(args, "awaiting_only", False),
                 ))
         elif args.command == "search":
-            if not args.domain.strip():
-                raise ValueError('Explicit non-empty domain is required')
-            print(tools.search_vector_lake(
-                args.query,
-                args.top_k,
-                domain=args.domain,
-                cluster=args.cluster or '',
-                include_history=getattr(args, "include_history", False),
-                mode=getattr(args, "mode", "page"),
-                allow_external_embedding=args.allow_external_embedding,
-                profile=args.profile, use_chunks=args.use_chunks,
-            ))
+            has_single = bool((args.domain or "").strip())
+            has_multi = bool(args.domains and any(d.strip() for d in args.domains))
+            if not has_single and not has_multi:
+                raise ValueError('Explicit non-empty --domain or --domains is required')
+            search_kwargs = {
+                "domain": (args.domain or "").strip(),
+                "cluster": args.cluster or '',
+                "include_history": getattr(args, "include_history", False),
+                "mode": getattr(args, "mode", "page"),
+                "allow_external_embedding": args.allow_external_embedding,
+                "profile": args.profile,
+                "use_chunks": args.use_chunks,
+            }
+            if args.domains:
+                search_kwargs["domains"] = args.domains
+            if getattr(args, "filter_expr", ""):
+                search_kwargs["filter_expr"] = args.filter_expr.strip()
+            print(tools.search_vector_lake(args.query, args.top_k, **search_kwargs))
         elif args.command == "lint":
             print(tools.lint_vector_lake(getattr(args, "auto_fix", False)))
         elif args.command == "query":
@@ -426,11 +493,153 @@ def main() -> int:
                 limit=getattr(args, "limit", 10),
             ))
         elif args.command == "review":
-            print(tools.review_vector_lake(action=args.action, index=args.index, resolution=getattr(args, "resolution", "skip")))
+            if args.action == "archive":
+                from vector_lake.workbench_backend import archive_terminal_governance_items
+                result = archive_terminal_governance_items(
+                    dry_run=not getattr(args, "apply", False),
+                    limit=getattr(args, "limit", 5000),
+                )
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                manifest_raw = (getattr(args, "manifest_json", "") or "").strip()
+                manifest = json.loads(manifest_raw) if manifest_raw else None
+                print(tools.review_vector_lake(
+                    action=args.action,
+                    index=args.index,
+                    resolution=getattr(args, "resolution", "skip"),
+                    change_manifest=manifest,
+                ))
         elif args.command == "audit-graph":
             print(tools.audit_graph())
         elif args.command == "doctor":
             print(tools.doctor_vector_lake())
+        elif args.command == "init":
+            from vector_lake.config_profiles import init_workspace
+            result = init_workspace(
+                args.memory_dir,
+                backend=args.backend,
+                profile=args.profile,
+                config_path=args.config,
+                force=bool(getattr(args, "force", False)),
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.command == "status":
+            from vector_lake.workbench_backend import collect_cli_status
+            report = collect_cli_status()
+            if getattr(args, "json", False):
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                rt = report["runtime"]
+                gov = report["governance"]
+                print(
+                    f"KnowWeave core={rt['core'].get('installed') or rt['core'].get('status')} "
+                    f"(expected {rt['expected_core_version']}) | "
+                    f"db={rt['db_bytes'] / 1048576:.1f} MiB | "
+                    f"pending_gov={gov['counts_by_status'].get('pending', 0)}"
+                )
+                for name, entry in report["projections"].items():
+                    print(f"  [{entry['state'].upper():8s}] {name:18s} {entry['detail']}")
+        elif args.command == "up":
+            import os
+            from vector_lake.config_profiles import apply_profile
+            from vector_lake.workbench_backend import collect_cli_status
+            applied = apply_profile(args.profile)
+            if getattr(args, "no_runner", False):
+                os.environ["VECTOR_LAKE_RUNNER_AUTOSTART"] = "0"
+                applied["VECTOR_LAKE_RUNNER_AUTOSTART"] = "0"
+            if getattr(args, "dry_run", False):
+                print(json.dumps({
+                    "dry_run": True,
+                    "profile": args.profile,
+                    "applied_defaults": applied,
+                    "status": collect_cli_status(),
+                }, ensure_ascii=False, indent=2))
+            else:
+                from vector_lake.watchdog_app import start_watchdog
+                start_watchdog()
+        elif args.command == "export-graph":
+            from vector_lake.indexer import export_graph_snapshots
+            print(json.dumps(export_graph_snapshots(), ensure_ascii=False, indent=2))
+        elif args.command == "compact-storage":
+            from vector_lake.storage_compactor import compact_storage
+            report = compact_storage(
+                dry_run=not getattr(args, "apply", False),
+                prune_outbox_days=getattr(args, "prune_outbox_days", 30),
+                archive_governance=not getattr(args, "no_archive_governance", False),
+                normalize_memory_status=not getattr(args, "no_normalize_memory_status", False),
+                vacuum=bool(getattr(args, "vacuum", False)),
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif args.command == "ontology":
+            from vector_lake import ontology_registry
+            from vector_lake.wiki_utils import get_memory_dir
+
+            export_target = (getattr(args, "export_default", "") or "").strip()
+            if export_target:
+                out_path = ontology_registry.export_default_ontology(
+                    export_target, overwrite=bool(getattr(args, "overwrite", False))
+                )
+                payload = {"exported": True, "path": str(out_path)}
+            else:
+                ont_path = get_memory_dir() / "ontology.yaml"
+                if ont_path.is_file():
+                    payload = ontology_registry.validate_ontology_file(ont_path)
+                else:
+                    ont = ontology_registry.load_ontology()
+                    payload = {
+                        "valid": True,
+                        "path": None,
+                        "source": "built-in",
+                        "name": ont["name"],
+                        "schema_version": ont["schema_version"],
+                        "domain_count": len(ont["domains"]),
+                        "vertical_count": len(ont["verticals"]),
+                        "alias_count": len(ont["domain_aliases"]),
+                        "metric_count": len(ont["metrics"]),
+                    }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif args.command == "convert-source":
+            from vector_lake.ingest_converters import convert_source_document
+
+            report = convert_source_document(
+                args.raw_path,
+                apply=bool(getattr(args, "apply", False)),
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif args.command == "metrics":
+            from vector_lake import claim_metrics
+
+            apply_changes = bool(getattr(args, "apply", False))
+            if getattr(args, "sync", False) or getattr(args, "detect_contradictions", False):
+                out: dict = {}
+                if getattr(args, "sync", False):
+                    out["sync"] = claim_metrics.sync_claim_metrics(dry_run=not apply_changes)
+                if getattr(args, "detect_contradictions", False):
+                    out["contradictions"] = claim_metrics.detect_metric_contradictions(
+                        dry_run=not apply_changes
+                    )
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                report = claim_metrics.query_metrics(
+                    domain=getattr(args, "domain", "") or "",
+                    domains=getattr(args, "domains", None),
+                    metric_key=getattr(args, "metric_key", "") or "",
+                    entity_key=getattr(args, "entity_key", "") or "",
+                    period_from=getattr(args, "period_from", "") or "",
+                    period_to=getattr(args, "period_to", "") or "",
+                    agg=getattr(args, "agg", "list"),
+                    group_by=getattr(args, "group_by", "entity"),
+                    limit=getattr(args, "limit", 50),
+                )
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif args.command == "bitemporal-backfill":
+            from vector_lake import bitemporal_memory
+
+            report = bitemporal_memory.backfill_bitemporal_supersessions(
+                dry_run=not getattr(args, "apply", False),
+                create_backup=not getattr(args, "no_backup", False),
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
         elif args.command == "research":
             print(tools.research_vector_lake(getattr(args, "dry_run", False)))
         elif args.command == "debt":

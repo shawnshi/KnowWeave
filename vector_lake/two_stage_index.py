@@ -46,7 +46,7 @@ META_TABLE = "vec_emb_two_stage_meta"
 # correct).  Depth buys margin for such regions; the adaptive "extend until the boundary is not
 # inside a tie crowd" rule is the next step, not implemented here.
 DEFAULT_SHORTLIST = 256
-DEFAULT_FUSION_MODES = ("auto", "ram", "two_stage", "legacy")
+DEFAULT_FUSION_MODES = ("auto", "ram", "compact", "two_stage", "legacy")
 DEFAULT_RAM_SHORTLIST = 64
 _VIEWS = threading.local()
 _STATUS_CACHE_LOCK = threading.Lock()
@@ -75,12 +75,18 @@ def _status_cache_key(conn: sqlite3.Connection) -> tuple | None:
                 break
         if not db_path:
             return None
-        dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
-        tc = int(conn.total_changes)
         sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
         from vector_lake import scoped_retrieval_index
         vec_rev = scoped_retrieval_index.vector_revision(conn)
-        return (db_path, dv, tc, sv, vec_rev)
+        if vec_rev is not None:
+            proj_row = conn.execute(
+                "SELECT model, dimension FROM vec_embedding_projection WHERE id = 1"
+            ).fetchone()
+            proj_key = (str(proj_row[0] or ""), int(proj_row[1] or 0)) if proj_row is not None else None
+            return (db_path, sv, vec_rev, proj_key)
+        dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        tc = int(conn.total_changes)
+        return (db_path, dv, tc, sv, None)
     except sqlite3.Error:
         return None
 
@@ -328,6 +334,10 @@ def query_view(conn: sqlite3.Connection, *, status_hint: tuple | None = None):
         if owned and state is not None and requested in ("auto", "ram"):
             from vector_lake import ram_candidate_index
             lease = ram_candidate_index.acquire(conn, state)
+        compact_idx = None
+        if owned and state is not None and (requested == "compact" or (requested == "auto" and lease is None)):
+            from vector_lake import vector_ram_engine
+            compact_idx = vector_ram_engine.acquire(conn, state)
         from vector_lake.retrieval_runtime import generation
         if state is not None:
             revision = state.get('vector_revision')
@@ -338,9 +348,16 @@ def query_view(conn: sqlite3.Connection, *, status_hint: tuple | None = None):
                            _projection_digest(conn, FLOAT_TABLE if requested == 'two_stage' else 'vec_embeddings'))
             generation('vectors', (state.get('model'), state.get('dimension'), state.get('row_count'),
                                    state.get('written_at'), revision, content))
-        if requested in ('auto', 'ram') and lease is None:
+        if requested in ('auto', 'ram') and lease is None and compact_idx is None:
             state = None
-        backend = "legacy" if state is None else "ram" if lease is not None else "two_stage"
+        elif requested == 'compact' and compact_idx is None:
+            state = None
+        backend = (
+            "legacy" if state is None
+            else "ram" if lease is not None
+            else "compact" if compact_idx is not None
+            else "two_stage"
+        )
         from vector_lake.retrieval_runtime import backend as record_backend
         record_backend('exact_sql' if backend == 'legacy' else backend)
         view = QueryView(conn, state, requested, backend, lease, owned, state_token)
@@ -372,6 +389,11 @@ def shortlist_keys(
     view = _current_view(conn)
     if view is not None and view.lease is not None:
         return view.lease.shortlist(query_blob, k)
+    if view is not None and view.backend == "compact" and view.state is not None:
+        from vector_lake import vector_ram_engine
+        hits = vector_ram_engine.search(conn, view.state, query_blob, k, shortlist=max(int(k), DEFAULT_SHORTLIST))
+        if hits is not None:
+            return [key for key, _ in hits]
     rows = conn.execute(
         f"SELECT page_key FROM {BITS_TABLE}"
         " WHERE bits MATCH vec_bit(vec_quantize_binary(vec_f32(?))) AND k = ?"

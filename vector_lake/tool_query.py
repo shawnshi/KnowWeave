@@ -88,12 +88,161 @@ def _prune_stale_query_contexts(tmp_dir) -> None:
 
 COMPARATIVE_QUERY_PATTERN = re.compile(
     # A word-boundary match, because ``"vs" in query_str`` also fires on "always", "canvas",
-    # "reviews" and "obvious".  This is a prompt hint only: the comment it replaced called this
-    # "V11.2 Multi-Hop Parallel Retrieval", but no parallel retrieval exists here -- the flag adds
-    # one sentence asking the model to weight both sides evenly.
+    # "reviews" and "obvious".
     r"(?<![a-z0-9])vs\.?(?![a-z0-9])|versus|对比",
     re.IGNORECASE,
 )
+
+_VS_SPLIT_RE = re.compile(
+    r"^\s*(?:请|帮我|试)?(?:分析|比较|对比)?\s*(.+?)\s+(?:vs\.?|versus)\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+_ZH_COMPARE_PREFIX_SPACED_RE = re.compile(
+    r"(?:对比|比较)\s+(.+?)\s+(?:与|和|跟)\s+(.+)$"
+)
+_ZH_COMPARE_PREFIX_RE = re.compile(
+    r"(?:对比|比较)\s*([^与跟]+?)\s*(?:与|跟)\s*(.+)$"
+)
+_ZH_COMPARE_INFIX_SPACED_RE = re.compile(
+    r"^(.+?)\s+(?:与|和|跟)\s+(.+?)\s*(?:的)?(?:对比|比较)"
+)
+_ZH_COMPARE_INFIX_RE = re.compile(
+    r"^(.+?)\s*(?:与|跟)\s*(.+?)\s*(?:的)?(?:对比|比较)"
+)
+_ZH_DIRECT_CONTRAST_RE = re.compile(r"^(.+?)\s*对比\s*(.+)$")
+_SIDE_TAIL_STRIP_RE = re.compile(
+    r"(?:的?(?:架构)?(?:差异|区别|优劣|对比|比较|异同|分析|性能|价格|方案|特点)|[?？。！!.,，；;：:]+)+\s*$"
+)
+_SIDE_HEAD_STRIP_RE = re.compile(r"^(?:请|帮我|总结|分析|对比|比较|评估)\s*")
+
+
+def _clean_comparison_side(raw: str) -> str:
+    text = str(raw or "").strip()
+    text = _SIDE_HEAD_STRIP_RE.sub("", text).strip()
+    text = _SIDE_TAIL_STRIP_RE.sub("", text).strip()
+    return text.strip(" \t\r\n\"'“”‘’()（）[]【】")
+
+
+def extract_comparison_sides(query_str: str) -> tuple[str, str] | None:
+    """Extract ``(side_a, side_b)`` from a comparative query, or ``None``."""
+    text = str(query_str or "").strip()
+    if not text:
+        return None
+    for pattern in (
+        _VS_SPLIT_RE,
+        _ZH_COMPARE_PREFIX_SPACED_RE,
+        _ZH_COMPARE_PREFIX_RE,
+        _ZH_COMPARE_INFIX_SPACED_RE,
+        _ZH_COMPARE_INFIX_RE,
+        _ZH_DIRECT_CONTRAST_RE,
+    ):
+        match = pattern.search(text)
+        if not match:
+            continue
+        left = _clean_comparison_side(match.group(1))
+        right = _clean_comparison_side(match.group(2))
+        if left and right and left.casefold() != right.casefold():
+            return (left, right)
+    return None
+
+
+def _summarize_side_hits(raw_result: object, limit: int = 3) -> list[str]:
+    text = str(raw_result or "").strip()
+    if not text or text.startswith("No "):
+        return []
+    hits: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("- ", "* ", "### ", "## ", "**")):
+            clean = re.sub(r"\s+", " ", stripped)
+            if len(clean) > 120:
+                clean = clean[:117] + "..."
+            hits.append(clean)
+            if len(hits) >= limit:
+                break
+    return hits
+
+
+def _build_comparative_evidence(
+    query_str: str,
+    *,
+    domain: str | None = None,
+    cluster: str | None = None,
+    allow_external_embedding: bool = False,
+    profile: str = "auto",
+    use_chunks: bool = False,
+    max_chars: int = 12000,
+) -> str:
+    """Run dual-side scoped retrieval + metric comparison for comparative queries."""
+    sides = extract_comparison_sides(query_str)
+    if sides is None:
+        return ""
+    side_a, side_b = sides
+    budget = max(0, min(int(max_chars) // 3, 4000))
+    if budget < 180:
+        return ""
+
+    from vector_lake import claim_metrics
+    from vector_lake.tool_search import search_vector_lake
+
+    def _run_side(term: str) -> list[str]:
+        try:
+            res = search_vector_lake(
+                term,
+                top_k=4,
+                domain=domain,
+                cluster=cluster,
+                mode="page",
+                allow_external_embedding=allow_external_embedding,
+                profile=profile,
+                use_chunks=use_chunks,
+            )
+            return _summarize_side_hits(res, limit=3)
+        except Exception as exc:
+            log.debug("Comparative sub-retrieval skipped for '%s': %s", term, type(exc).__name__)
+            return []
+
+    hits_a = _run_side(side_a)
+    hits_b = _run_side(side_b)
+
+    metric_rows: list[str] = []
+    if domain:
+        try:
+            ma = claim_metrics.query_metrics(domain=domain, entity_key=side_a, agg="list", limit=10).get("rows") or []
+            mb = claim_metrics.query_metrics(domain=domain, entity_key=side_b, agg="list", limit=10).get("rows") or []
+            by_metric: dict[tuple[str, str], list[str]] = {}
+            for r in ma:
+                key = (r["metric_key"], r["period"] or "-")
+                by_metric.setdefault(key, ["-", "-"])[0] = f"{r['raw_value']} ({r['source_key'] or r['claim_id']})"
+            for r in mb:
+                key = (r["metric_key"], r["period"] or "-")
+                by_metric.setdefault(key, ["-", "-"])[1] = f"{r['raw_value']} ({r['source_key'] or r['claim_id']})"
+            for (mk, per), (va, vb) in sorted(by_metric.items())[:8]:
+                metric_rows.append(f"| Metric: {mk} [{per}] | {va} | {vb} |")
+        except Exception as exc:
+            log.debug("Comparative metrics lookup skipped: %s", type(exc).__name__)
+
+    if not hits_a and not hits_b and not metric_rows:
+        return ""
+
+    esc_a = side_a.replace("|", "\\|")
+    esc_b = side_b.replace("|", "\\|")
+    lines = [
+        "\n\n--- COMPARATIVE EVIDENCE MATRIX ---",
+        f"| Dimension / Source | {esc_a} | {esc_b} |",
+        "| --- | --- | --- |",
+        *metric_rows,
+    ]
+    max_hits = max(len(hits_a), len(hits_b))
+    for idx in range(max_hits):
+        va = (hits_a[idx] if idx < len(hits_a) else "-").replace("|", "\\|")
+        vb = (hits_b[idx] if idx < len(hits_b) else "-").replace("|", "\\|")
+        lines.append(f"| Evidence #{idx + 1} | {va} | {vb} |")
+
+    block = "\n".join(lines)
+    if len(block) > budget:
+        block = block[: budget - 3].rstrip() + "..."
+    return block
 
 
 def _render_context_payload(query_str: str, context: dict) -> str:
@@ -107,6 +256,7 @@ def _render_context_payload(query_str: str, context: dict) -> str:
         raise ValueError("budget_max must be positive")
     wiki = str(context.get("wiki_context") or "")
     original_wiki = wiki
+    comparative_matrix = str(context.get("comparative_matrix") or "")
     serialization_omissions = []
     spans = context.get("_wiki_spans")
     index = str(context.get("index_summary") or "")
@@ -120,6 +270,8 @@ def _render_context_payload(query_str: str, context: dict) -> str:
         parts = []
         if COMPARATIVE_QUERY_PATTERN.search(query_str):
             parts.append(read_template("prompts/query/comparison.md", root=get_extension_root()))
+        if comparative_matrix:
+            parts.append(comparative_matrix)
         if context.get("memory_packet"):
             parts.append(
                 f"\n\n--- OPERATIONAL MEMORY PACKET "
@@ -154,6 +306,10 @@ def _render_context_payload(query_str: str, context: dict) -> str:
         wiki = wiki[:previous].rstrip() if previous >= 0 else ""
         if not any("Wiki pages omitted" in note for note in notes):
             notes.append("Wiki pages omitted from serialized payload to meet the budget.")
+        payload = render()
+    if over_budget(payload) and comparative_matrix:
+        comparative_matrix = ""
+        serialization_omissions.append("Comparative evidence matrix omitted to meet the budget.")
         payload = render()
     while over_budget(payload) and index:
         index = index.rsplit("\n", 1)[0] if "\n" in index else ""
@@ -193,6 +349,18 @@ def preview_query_context(
                "profile": profile, "use_chunks": use_chunks} if domain or cluster else {}
     with retrieval_runtime.timed_stage('query_context_assembly'):
         context = assemble_context(query_str, **options)
+    if "comparative_matrix" not in context and extract_comparison_sides(query_str) is not None:
+        matrix = _build_comparative_evidence(
+            query_str,
+            domain=domain,
+            cluster=cluster,
+            allow_external_embedding=allow_external_embedding,
+            profile=profile,
+            use_chunks=use_chunks,
+            max_chars=int(context.get("budget_max") or 12000),
+        )
+        if matrix:
+            context["comparative_matrix"] = matrix
     with retrieval_runtime.timed_stage('query_context_render'):
         return _render_context_payload(query_str, context)
 
@@ -208,6 +376,18 @@ def prepare_query_context(
                "profile": profile, "use_chunks": use_chunks} if domain or cluster else {}
     with retrieval_runtime.timed_stage('query_context_assembly'):
         context = assemble_context(query_str, **options)
+    if "comparative_matrix" not in context and extract_comparison_sides(query_str) is not None:
+        matrix = _build_comparative_evidence(
+            query_str,
+            domain=domain,
+            cluster=cluster,
+            allow_external_embedding=allow_external_embedding,
+            profile=profile,
+            use_chunks=use_chunks,
+            max_chars=int(context.get("budget_max") or 12000),
+        )
+        if matrix:
+            context["comparative_matrix"] = matrix
     with retrieval_runtime.timed_stage('query_context_render'):
         context_block = _render_context_payload(query_str, context)
 

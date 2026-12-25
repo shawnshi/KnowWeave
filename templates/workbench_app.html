@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="text-scale" content="scale" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none';" />
+  <title>KnowWeave Workbench</title>
+  <style>
+    @layer reset, tokens, base, components, utilities;
+
+    @layer reset {
+      *, *::before, *::after { box-sizing: border-box; }
+      html, body { margin: 0; padding: 0; }
+      button, input, select { font: inherit; color: inherit; }
+      h1, h2, h3, p { margin: 0; }
+    }
+
+    @layer tokens {
+      :root {
+        color-scheme: light dark;
+        --canvas-bg: light-dark(#f2f6fa, #121212);
+        --surface-bg: light-dark(#ffffff, #1e1e1e);
+        --surface-subtle: light-dark(rgba(26, 35, 44, 0.04), rgba(255, 255, 255, 0.06));
+        --ink-primary: light-dark(#1a232c, #e0e0e0);
+        --ink-secondary: light-dark(#5c6b7a, #a0aab5);
+        --brand-primary: light-dark(#005eb8, #4da3ff);
+        --action-primary-bg: light-dark(#005eb8, #1565c0);
+        --action-primary-hover: light-dark(#004b93, #1976d2);
+        --action-primary-text: #ffffff;
+        --border-subtle: light-dark(#d1d9e0, #333333);
+        --border-control: light-dark(#5c6b7a, #8a96a3);
+        --status-ok-bg: light-dark(#e7f6ef, #0d2e22);
+        --status-ok-ink: light-dark(#006b45, #6ee7b7);
+        --status-warn-bg: light-dark(#fff4e5, #332200);
+        --status-warn-ink: light-dark(#805500, #fcd34d);
+        --status-err-bg: light-dark(#fdecec, #3b1219);
+        --status-err-ink: light-dark(#b42318, #fda4af);
+        --font-sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei UI', sans-serif;
+        --font-mono: 'JetBrains Mono', 'Cascadia Code NF', Consolas, monospace;
+        --radius-sm: 4px;
+        --radius-md: 8px;
+      }
+
+      @media (prefers-contrast: more) {
+        :root {
+          --border-subtle: var(--border-control);
+        }
+      }
+    }
+
+    @layer base {
+      body {
+        font-family: var(--font-sans);
+        font-size: 0.875rem;
+        line-height: 1.5;
+        background: var(--canvas-bg);
+        color: var(--ink-primary);
+        min-block-size: 100%;
+        display: flex;
+        flex-direction: column;
+        accent-color: var(--brand-primary);
+        scrollbar-color: var(--border-control) transparent;
+        scrollbar-width: thin;
+      }
+
+      h1 { font-size: 1.125rem; font-weight: 600; line-height: 1.35; text-wrap: balance; }
+      h2 { font-size: 0.9375rem; font-weight: 600; line-height: 1.4; }
+      code, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+      :focus-visible {
+        outline: 2px solid var(--brand-primary);
+        outline-offset: 2px;
+      }
+
+      @media (forced-colors: active) {
+        button, select, input, .card { border: 1px solid CanvasText; }
+      }
+    }
+
+    @layer components {
+      .topbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 16px;
+        background: var(--surface-bg);
+        border-block-end: 1px solid var(--border-subtle);
+      }
+      .brand { display: flex; align-items: center; gap: 10px; min-inline-size: 0; }
+      .brand-dot {
+        inline-size: 10px; block-size: 10px; border-radius: 50%;
+        background: var(--brand-primary); flex-shrink: 0;
+      }
+      .subtitle { font-size: 0.75rem; color: var(--ink-secondary); }
+      .tabs {
+        display: flex; gap: 4px; padding: 3px;
+        background: var(--surface-subtle);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+      }
+      .tab-btn {
+        min-block-size: 32px; padding: 4px 12px; border: 1px solid transparent;
+        border-radius: var(--radius-sm); background: transparent;
+        color: var(--ink-secondary); cursor: pointer; font-size: 0.8125rem;
+        transition: opacity 150ms ease-out;
+      }
+      .tab-btn[aria-selected="true"] {
+        background: var(--surface-bg);
+        color: var(--ink-primary);
+        border-color: var(--border-control);
+        font-weight: 600;
+      }
+      .btn {
+        min-block-size: 32px; min-inline-size: 32px; padding: 4px 10px;
+        border: 1px solid var(--border-control); border-radius: var(--radius-sm);
+        background: var(--surface-bg); color: var(--ink-primary);
+        cursor: pointer; font-size: 0.75rem; font-weight: 500;
+        transition: opacity 150ms ease-out;
+      }
+      .btn:hover:not(:disabled) { opacity: 0.88; }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .btn-primary {
+        background: var(--action-primary-bg); border-color: var(--action-primary-bg);
+        color: var(--action-primary-text);
+      }
+      .btn-primary:hover:not(:disabled) { background: var(--action-primary-hover); }
+      .select-ctrl {
+        min-block-size: 32px; padding: 4px 8px;
+        border: 1px solid var(--border-control); border-radius: var(--radius-sm);
+        background: var(--surface-bg); font-size: 0.75rem;
+      }
+      .metrics-bar {
+        display: flex; flex-wrap: wrap; gap: 12px;
+        padding: 8px 16px;
+        background: var(--surface-subtle);
+        border-block-end: 1px solid var(--border-subtle);
+        font-size: 0.75rem; color: var(--ink-secondary);
+      }
+      .main-grid {
+        flex: 1; display: grid; grid-template-columns: 1fr;
+        gap: 12px; padding: 12px 16px; min-inline-size: 0;
+      }
+      @media (min-width: 760px) {
+        .split-grid { grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.15fr); }
+      }
+      .card {
+        background: var(--surface-bg);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+        padding: 12px;
+        min-inline-size: 0;
+      }
+      .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-end: 10px; }
+      .cluster-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-block-end: 10px; }
+      .cluster-chip {
+        display: inline-flex; align-items: center; gap: 6px;
+        padding: 4px 8px; border: 1px solid var(--border-control);
+        border-radius: var(--radius-sm); background: var(--surface-subtle);
+        font-size: 0.75rem; cursor: pointer;
+      }
+      .item-list { display: flex; flex-direction: column; gap: 6px; max-block-size: 56vh; overflow-y: auto; }
+      .item-row {
+        display: grid; grid-template-columns: minmax(0, 1fr) auto;
+        gap: 8px; align-items: start; padding: 8px 10px;
+        border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+        background: var(--surface-bg); cursor: pointer; text-align: start;
+      }
+      .item-row[aria-current="true"] {
+        border-color: var(--brand-primary);
+        background: var(--surface-subtle);
+      }
+      .badge {
+        display: inline-block; padding: 2px 6px; border-radius: var(--radius-sm);
+        font-size: 0.75rem; font-weight: 500;
+      }
+      .badge-ok { background: var(--status-ok-bg); color: var(--status-ok-ink); }
+      .badge-warn { background: var(--status-warn-bg); color: var(--status-warn-ink); }
+      .badge-err { background: var(--status-err-bg); color: var(--status-err-ink); }
+      .excerpt {
+        white-space: pre-wrap; word-break: break-word;
+        font-family: var(--font-mono); font-size: 0.75rem; line-height: 1.5;
+        background: var(--surface-subtle); border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-sm); padding: 10px;
+        max-block-size: 260px; overflow-y: auto;
+      }
+      .proj-grid {
+        display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+        gap: 8px;
+      }
+      .canvas-wrap {
+        inline-size: 100%; block-size: 360px; position: relative;
+        border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+        overflow: hidden; background: var(--canvas-bg);
+      }
+      #graph-canvas { inline-size: 100%; block-size: 100%; display: block; }
+      .toast {
+        position: fixed; inset-block-end: 12px; inset-inline-end: 12px;
+        max-inline-size: 360px; padding: 8px 12px;
+        border-radius: var(--radius-md); border: 1px solid var(--border-control);
+        background: var(--surface-bg); color: var(--ink-primary);
+        font-size: 0.75rem; z-index: 50;
+      }
+      .toast-err { background: var(--status-err-bg); color: var(--status-err-ink); border-color: var(--status-err-ink); }
+    }
+
+    @layer utilities {
+      .hidden { display: none !important; }
+      .muted { color: var(--ink-secondary); }
+      .small { font-size: 0.75rem; }
+      .stack { display: flex; flex-direction: column; gap: 8px; }
+      .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .grow { flex: 1; min-inline-size: 0; }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { transition-duration: 0.01ms !important; }
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <div>
+        <h1>KnowWeave Workbench</h1>
+        <div class="subtitle" id="status-line">Waiting for MCP host snapshot…</div>
+      </div>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Workbench views">
+      <button class="tab-btn" role="tab" id="tab-gov" aria-selected="true" data-tab="gov">治理收件箱</button>
+      <button class="tab-btn" role="tab" id="tab-prov" aria-selected="false" data-tab="prov">分屏溯源</button>
+      <button class="tab-btn" role="tab" id="tab-graph" aria-selected="false" data-tab="graph">拓扑与投影</button>
+    </div>
+  </header>
+
+  <div class="metrics-bar mono" id="metrics-bar">
+    <span>Core: -</span>
+    <span>Entities: -</span>
+    <span>Claims: -</span>
+    <span>Memory: -</span>
+    <span>Pending Gov: -</span>
+  </div>
+
+  <main class="main-grid">
+    <!-- TAB 1: Governance Triage -->
+    <section id="panel-gov" role="tabpanel" aria-labelledby="tab-gov" class="stack">
+      <div class="card">
+        <div class="toolbar">
+          <label class="small muted">状态
+            <select id="filter-status" class="select-ctrl">
+              <option value="pending">pending</option>
+              <option value="untyped">untyped</option>
+              <option value="resolved">resolved</option>
+              <option value="superseded">superseded</option>
+              <option value="all">all</option>
+            </select>
+          </label>
+          <label class="small muted">类型
+            <select id="filter-type" class="select-ctrl">
+              <option value="">全部</option>
+              <option value="contradiction">contradiction</option>
+              <option value="merge">merge</option>
+              <option value="evidence-gap">evidence-gap</option>
+              <option value="community_naming">community_naming</option>
+              <option value="suggestion">suggestion</option>
+            </select>
+          </label>
+          <button class="btn" id="btn-refresh">刷新</button>
+          <span class="small muted">快捷键: J/K 切换 · S 跳过 · A 确认</span>
+        </div>
+        <div class="cluster-strip" id="cluster-strip"></div>
+        <div class="item-list" id="gov-list" role="listbox" aria-label="Governance items"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Provenance Split-Pane -->
+    <section id="panel-prov" role="tabpanel" aria-labelledby="tab-prov" class="hidden">
+      <div class="main-grid split-grid" style="padding:0;">
+        <div class="card stack">
+          <div class="row" style="justify-content:space-between;">
+            <h2 id="detail-title">请选择一条治理项</h2>
+            <span class="badge badge-warn" id="detail-prov-badge">unverified</span>
+          </div>
+          <p class="small muted" id="detail-meta"></p>
+          <div class="excerpt" id="detail-desc">在治理收件箱点击任意条目即可载入 canonical 版本与原文跨度预览。</div>
+          <div class="row">
+            <button class="btn" id="btn-skip" disabled>跳过 (S)</button>
+            <button class="btn" id="btn-ack" disabled>确认 (A)</button>
+            <button class="btn btn-primary" id="btn-pin" disabled>钉入对话上下文</button>
+          </div>
+        </div>
+        <div class="card stack">
+          <div class="row" style="justify-content:space-between;">
+            <h2>关联页面与原文快照</h2>
+            <button class="btn" id="btn-open-side" disabled>侧栏打开原件</button>
+          </div>
+          <div id="wiki-previews" class="stack"></div>
+          <div>
+            <div class="small muted" style="margin-block-end:4px;">Raw Source 预览</div>
+            <div class="excerpt" id="raw-preview">无已绑定 raw 来源预览</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Topology & Projections -->
+    <section id="panel-graph" role="tabpanel" aria-labelledby="tab-graph" class="hidden stack">
+      <div class="card">
+        <div class="toolbar">
+          <h2>知识拓扑（交互式 2D Canvas）</h2>
+          <select id="graph-domain" class="select-ctrl">
+            <option value="">全部域抽样</option>
+          </select>
+          <button class="btn" id="btn-pin-node" disabled>钉选节点到对话</button>
+          <span class="small muted" id="graph-selected-label">点击节点查看详情</span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="graph-canvas"></canvas>
+        </div>
+      </div>
+      <div class="card stack">
+        <h2>8 大派生投影健康状态</h2>
+        <div class="proj-grid" id="proj-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      const state = {
+        snapshot: null,
+        items: [],
+        selectedIndex: -1,
+        selectedDetail: null,
+        selectedNode: null,
+        reqId: 1,
+        pending: new Map(),
+        hostCaps: {},
+        graphPositions: []
+      };
+
+      const el = (id) => document.getElementById(id);
+
+      function showToast(msg, isErr) {
+        const t = el('toast');
+        t.textContent = msg;
+        t.className = 'toast' + (isErr ? ' toast-err' : '');
+        t.setAttribute('role', isErr ? 'alert' : 'status');
+        clearTimeout(showToast._timer);
+        showToast._timer = setTimeout(() => t.classList.add('hidden'), 4200);
+      }
+
+      function rpcSend(method, params) {
+        const id = state.reqId++;
+        return new Promise((resolve, reject) => {
+          state.pending.set(id, { resolve, reject });
+          window.parent.postMessage({ jsonrpc: '2.0', id, method, params: params || {} }, '*');
+          setTimeout(() => {
+            if (state.pending.has(id)) {
+              state.pending.delete(id);
+              reject(new Error('RPC timeout: ' + method));
+            }
+          }, 12000);
+        });
+      }
+
+      function rpcNotify(method, params) {
+        window.parent.postMessage({ jsonrpc: '2.0', method, params: params || {} }, '*');
+      }
+
+      async function callTool(name, args) {
+        const res = await rpcSend('tools/call', { name, arguments: args || {} });
+        if (res && res.structuredContent) return res.structuredContent;
+        const txt = res && res.content && res.content[0] && res.content[0].text;
+        if (txt) {
+          try { return JSON.parse(txt); } catch (_) { return { text: txt }; }
+        }
+        return res;
+      }
+
+      function applyHostContext(ctx) {
+        if (!ctx) return;
+        if (ctx.theme) {
+          document.documentElement.style.colorScheme = ctx.theme === 'dark' ? 'dark' : 'light';
+        }
+        if (ctx.styles && ctx.styles.variables) {
+          for (const [k, v] of Object.entries(ctx.styles.variables)) {
+            document.documentElement.style.setProperty(k, String(v));
+          }
+        }
+        drawGraph();
+      }
+
+      function switchTab(tabName) {
+        for (const t of ['gov', 'prov', 'graph']) {
+          el('tab-' + t).setAttribute('aria-selected', String(t === tabName));
+          el('panel-' + t).classList.toggle('hidden', t !== tabName);
+        }
+        if (tabName === 'graph') requestAnimationFrame(drawGraph);
+      }
+
+      function renderMetrics(snap) {
+        if (!snap || !snap.runtime) return;
+        const rt = snap.runtime;
+        const tc = rt.table_counts || {};
+        const gov = snap.governance || {};
+        const pendingCount = (gov.counts_by_status && gov.counts_by_status.pending) || 0;
+        const coreLabel = rt.core && rt.core.installed ? ('v' + rt.core.installed) : (rt.core && rt.core.status || '-');
+        const dbMb = rt.db_bytes ? (rt.db_bytes / 1048576).toFixed(1) + ' MiB' : '-';
+        const bar = el('metrics-bar');
+        bar.textContent = '';
+        for (const label of [
+          `Core: ${coreLabel}`,
+          `DB: ${dbMb}`,
+          `Entities: ${tc.entities ?? '-'}`,
+          `Claims: ${tc.claims ?? '-'}`,
+          `Memory: ${tc.operational_memory ?? '-'}`,
+          `Pending Gov: ${pendingCount}`
+        ]) {
+          const span = document.createElement('span');
+          span.textContent = label;
+          bar.appendChild(span);
+        }
+        el('status-line').textContent = 'Synced ' + (snap.generated_at ? snap.generated_at.slice(11, 19) + 'Z' : 'now');
+      }
+
+      function renderGovernance(gov) {
+        state.items = (gov && gov.items) || [];
+        const strip = el('cluster-strip');
+        strip.innerHTML = '';
+        for (const c of ((gov && gov.clusters) || []).slice(0, 8)) {
+          const btn = document.createElement('button');
+          btn.className = 'cluster-chip';
+          btn.textContent = `${c.cluster_key} (${c.count}) · 批量跳过`;
+          btn.addEventListener('click', async () => {
+            try {
+              const out = await callTool('workbench_apply_action', {
+                item_ids: c.item_ids.slice(0, 100),
+                resolution: 'skip'
+              });
+              if (out && out.ok) {
+                showToast(`已跳过 ${out.resolved.length} 条 [${c.cluster_key}]`);
+                await refreshGovernance();
+              } else {
+                showToast('批量处理部分失败: ' + (out && out.error || out && out.code || 'unknown'), true);
+              }
+            } catch (err) {
+              showToast('操作失败: ' + err.message, true);
+            }
+          });
+          strip.appendChild(btn);
+        }
+
+        const list = el('gov-list');
+        list.innerHTML = '';
+        if (!state.items.length) {
+          list.innerHTML = '<div class="small muted">当前筛选条件下无治理项。</div>';
+          return;
+        }
+        state.items.forEach((item, idx) => {
+          const row = document.createElement('button');
+          row.className = 'item-row';
+          row.setAttribute('role', 'option');
+          row.setAttribute('aria-current', String(idx === state.selectedIndex));
+          const left = document.createElement('div');
+          const title = document.createElement('div');
+          title.style.fontWeight = '600';
+          title.textContent = item.title;
+          const desc = document.createElement('div');
+          desc.className = 'small muted';
+          desc.textContent = item.description || item.item_id;
+          left.appendChild(title);
+          left.appendChild(desc);
+
+          const badge = document.createElement('span');
+          badge.className = 'badge ' + (item.type === 'contradiction' ? 'badge-err' : 'badge-warn');
+          badge.textContent = item.type;
+          row.appendChild(left);
+          row.appendChild(badge);
+          row.addEventListener('click', () => selectItem(idx, true));
+          list.appendChild(row);
+        });
+      }
+
+      function renderProjections(projections) {
+        const grid = el('proj-grid');
+        grid.textContent = '';
+        if (!projections) return;
+        for (const [name, entry] of Object.entries(projections)) {
+          const st = String(entry && entry.state || 'unknown').toLowerCase();
+          const card = document.createElement('div');
+          card.className = 'card stack';
+          card.style.padding = '8px 10px';
+          const cls = st === 'healthy' ? 'badge-ok' : (st === 'degraded' ? 'badge-err' : 'badge-warn');
+          const header = document.createElement('div');
+          header.className = 'row';
+          header.style.justifyContent = 'space-between';
+          const title = document.createElement('strong');
+          title.className = 'mono small';
+          title.textContent = name;
+          const badge = document.createElement('span');
+          badge.className = `badge ${cls}`;
+          badge.textContent = st;
+          header.appendChild(title);
+          header.appendChild(badge);
+          const detail = document.createElement('div');
+          detail.className = 'small muted';
+          detail.textContent = String(entry && entry.detail || '').slice(0, 120);
+          card.appendChild(header);
+          card.appendChild(detail);
+          grid.appendChild(card);
+        }
+      }
+
+      async function selectItem(idx, openTab) {
+        if (idx < 0 || idx >= state.items.length) return;
+        state.selectedIndex = idx;
+        renderGovernance({ items: state.items, clusters: (state.snapshot && state.snapshot.governance && state.snapshot.governance.clusters) || [] });
+        const item = state.items[idx];
+        el('detail-title').textContent = item.title;
+        el('detail-meta').textContent = `ID: ${item.item_id} · Type: ${item.type} · Status: ${item.status}`;
+        el('btn-skip').disabled = false;
+        el('btn-ack').disabled = false;
+        el('btn-pin').disabled = false;
+        if (openTab) switchTab('prov');
+        try {
+          const detail = await callTool('workbench_query_data', { action: 'item', item_id: item.item_id });
+          if (detail && detail.ok) {
+            state.selectedDetail = detail;
+            el('detail-desc').textContent = detail.item.description || JSON.stringify(detail.item, null, 2);
+            const pBadge = el('detail-prov-badge');
+            pBadge.textContent = detail.provenance_status;
+            pBadge.className = 'badge ' + (detail.provenance_status === 'bound' ? 'badge-ok' : 'badge-warn');
+            el('raw-preview').textContent = detail.raw_preview || '无已绑定 raw 来源预览';
+            const wp = el('wiki-previews');
+            wp.innerHTML = '';
+            for (const p of (detail.wiki_previews || [])) {
+              const wrap = document.createElement('div');
+              wrap.className = 'stack';
+              const lbl = document.createElement('div');
+              lbl.className = 'small muted mono';
+              lbl.textContent = `${p.page} (ver: ${(p.canonical_version || 'n/a').slice(0, 12)})`;
+              const ex = document.createElement('div');
+              ex.className = 'excerpt';
+              ex.textContent = p.excerpt || `[${p.read_status}]`;
+              wrap.appendChild(lbl);
+              wrap.appendChild(ex);
+              wp.appendChild(wrap);
+            }
+            const firstUri = (detail.wiki_previews && detail.wiki_previews[0] && detail.wiki_previews[0].file_uri) || detail.raw_uri;
+            el('btn-open-side').disabled = !firstUri;
+            el('btn-open-side').dataset.uri = firstUri || '';
+          }
+        } catch (err) {
+          showToast('加载详情失败: ' + err.message, true);
+        }
+      }
+
+      async function resolveCurrent(resolution) {
+        if (state.selectedIndex < 0 || state.selectedIndex >= state.items.length) return;
+        const item = state.items[state.selectedIndex];
+        try {
+          const out = await callTool('workbench_apply_action', {
+            item_ids: [item.item_id],
+            resolution,
+            expected_versions: (state.selectedDetail && state.selectedDetail.expected_versions) || null
+          });
+          if (out && out.ok) {
+            showToast(`已处理 ${item.item_id} -> ${resolution}`);
+            await refreshGovernance();
+          } else {
+            showToast(`[${out && out.code || 'ERR'}] ${out && out.error || 'Action failed'}`, true);
+          }
+        } catch (err) {
+          showToast('操作失败: ' + err.message, true);
+        }
+      }
+
+      async function refreshGovernance() {
+        try {
+          const gov = await callTool('workbench_query_data', {
+            action: 'governance',
+            status: el('filter-status').value,
+            issue_type: el('filter-type').value,
+            limit: 60
+          });
+          if (state.snapshot) state.snapshot.governance = gov;
+          renderGovernance(gov);
+          renderMetrics(state.snapshot);
+        } catch (err) {
+          showToast('刷新失败: ' + err.message, true);
+        }
+      }
+
+      function populateDomains(graph) {
+        const sel = el('graph-domain');
+        const current = sel.value;
+        sel.innerHTML = '<option value="">全部域抽样</option>';
+        for (const d of ((graph && graph.domains) || [])) {
+          const opt = document.createElement('option');
+          opt.value = d;
+          opt.textContent = d;
+          sel.appendChild(opt);
+        }
+        sel.value = current;
+      }
+
+      function drawGraph() {
+        const canvas = el('graph-canvas');
+        const rect = canvas.parentElement.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.floor(rect.width * dpr);
+        canvas.height = Math.floor(rect.height * dpr);
+        const ctx = canvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+
+        const styles = getComputedStyle(document.documentElement);
+        const ink = styles.getPropertyValue('--ink-primary').trim() || '#1a232c';
+        const muted = styles.getPropertyValue('--ink-secondary').trim() || '#5c6b7a';
+        const brand = styles.getPropertyValue('--brand-primary').trim() || '#005eb8';
+        const border = styles.getPropertyValue('--border-subtle').trim() || '#d1d9e0';
+
+        const graph = (state.snapshot && state.snapshot.graph) || { nodes: [], edges: [] };
+        const nodes = graph.nodes || [];
+        const edges = graph.edges || [];
+        ctx.clearRect(0, 0, rect.width, rect.height);
+        if (!nodes.length) {
+          ctx.fillStyle = muted;
+          ctx.font = '12px sans-serif';
+          ctx.fillText('暂无图节点数据', 20, 32);
+          return;
+        }
+
+        const cx = rect.width / 2;
+        const cy = rect.height / 2;
+        const rx = Math.min(cx - 28, rect.width * 0.43);
+        const ry = Math.min(cy - 28, rect.height * 0.40);
+        const pos = new Map();
+        state.graphPositions = [];
+        nodes.forEach((n, i) => {
+          const angle = (i / nodes.length) * Math.PI * 2;
+          const ring = 0.45 + 0.55 * ((i % 3) / 2);
+          const x = cx + Math.cos(angle) * rx * ring;
+          const y = cy + Math.sin(angle) * ry * ring;
+          pos.set(n.id, { x, y, node: n });
+          state.graphPositions.push({ x, y, node: n });
+        });
+
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        for (const e of edges) {
+          const a = pos.get(e.source);
+          const b = pos.get(e.target);
+          if (!a || !b) continue;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+
+        for (const p of state.graphPositions) {
+          const selected = state.selectedNode && state.selectedNode.id === p.node.id;
+          ctx.fillStyle = selected ? ink : brand;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, selected ? 7 : 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.fillStyle = ink;
+        ctx.font = '12px sans-serif';
+        for (const p of state.graphPositions.slice(0, 18)) {
+          ctx.fillText(p.node.title.slice(0, 14), p.x + 8, p.y + 4);
+        }
+      }
+
+      el('graph-canvas').addEventListener('click', (ev) => {
+        const rect = ev.target.getBoundingClientRect();
+        const x = ev.clientX - rect.left;
+        const y = ev.clientY - rect.top;
+        let hit = null;
+        let best = 144;
+        for (const p of state.graphPositions) {
+          const d2 = (p.x - x) ** 2 + (p.y - y) ** 2;
+          if (d2 < best) { best = d2; hit = p.node; }
+        }
+        state.selectedNode = hit;
+        el('btn-pin-node').disabled = !hit;
+        el('graph-selected-label').textContent = hit ? `${hit.title} (${hit.domain})` : '点击节点查看详情';
+        drawGraph();
+      });
+
+      el('graph-domain').addEventListener('change', async () => {
+        try {
+          const graph = await callTool('workbench_query_data', {
+            action: 'graph',
+            domain: el('graph-domain').value,
+            limit: 120
+          });
+          if (state.snapshot) state.snapshot.graph = graph;
+          drawGraph();
+        } catch (err) {
+          showToast('加载图谱失败: ' + err.message, true);
+        }
+      });
+
+      el('btn-pin').addEventListener('click', () => {
+        if (!state.selectedDetail) return;
+        const item = state.selectedDetail.item;
+        rpcNotify('ui/update-model-context', {
+          content: [{
+            type: 'text',
+            text: `Governance item ${item.item_id} (${item.type}): ${item.title}\n${item.description || ''}`,
+            _meta: { 'com.google.antigravity/ui': { label: 'Gov: ' + item.title.slice(0, 24) } }
+          }]
+        });
+        showToast('已钉入对话上下文');
+      });
+
+      el('btn-pin-node').addEventListener('click', () => {
+        if (!state.selectedNode) return;
+        const n = state.selectedNode;
+        rpcNotify('ui/update-model-context', {
+          content: [{
+            type: 'text',
+            text: `KnowWeave node ${n.id} (${n.type}, domain=${n.domain}): ${n.title}`,
+            _meta: { 'com.google.antigravity/ui': { label: n.title.slice(0, 24) } }
+          }]
+        });
+        showToast('已钉选节点到对话');
+      });
+
+      el('btn-open-side').addEventListener('click', async () => {
+        const uri = el('btn-open-side').dataset.uri;
+        if (!uri) return;
+        try {
+          await rpcSend('com.google.antigravity/toggle-aux-pane', { tabType: 'fileView', uri });
+        } catch (_) {
+          showToast('当前宿主不支持侧栏直接打开原件', true);
+        }
+      });
+
+      el('tab-gov').addEventListener('click', () => switchTab('gov'));
+      el('tab-prov').addEventListener('click', () => switchTab('prov'));
+      el('tab-graph').addEventListener('click', () => switchTab('graph'));
+      el('filter-status').addEventListener('change', refreshGovernance);
+      el('filter-type').addEventListener('change', refreshGovernance);
+      el('btn-refresh').addEventListener('click', refreshGovernance);
+      el('btn-skip').addEventListener('click', () => resolveCurrent('skip'));
+      el('btn-ack').addEventListener('click', () => resolveCurrent('acknowledge'));
+
+      document.addEventListener('keydown', (ev) => {
+        if (ev.target.tagName === 'SELECT' || ev.target.tagName === 'INPUT') return;
+        if (ev.key === 'j' || ev.key === 'J') {
+          selectItem(Math.min(state.items.length - 1, state.selectedIndex + 1), false);
+        } else if (ev.key === 'k' || ev.key === 'K') {
+          selectItem(Math.max(0, state.selectedIndex - 1), false);
+        } else if (ev.key === 's' || ev.key === 'S') {
+          resolveCurrent('skip');
+        } else if (ev.key === 'a' || ev.key === 'A') {
+          resolveCurrent('acknowledge');
+        }
+      });
+
+      function applySnapshot(snap) {
+        if (!snap) return;
+        state.snapshot = snap;
+        renderMetrics(snap);
+        renderGovernance(snap.governance);
+        renderProjections(snap.projections);
+        populateDomains(snap.graph);
+        drawGraph();
+      }
+
+      window.addEventListener('message', (event) => {
+        const msg = event.data;
+        if (!msg || msg.jsonrpc !== '2.0') return;
+        if (msg.id && state.pending.has(msg.id)) {
+          const p = state.pending.get(msg.id);
+          state.pending.delete(msg.id);
+          if (msg.error) p.reject(new Error(msg.error.message || 'RPC error'));
+          else p.resolve(msg.result);
+          return;
+        }
+        if (msg.method === 'ui/notifications/tool-result') {
+          const sc = msg.params && msg.params.structuredContent;
+          if (sc) applySnapshot(sc);
+        } else if (msg.method === 'ui/notifications/host-context-changed') {
+          applyHostContext(msg.params);
+        }
+      });
+
+      window.addEventListener('resize', drawGraph);
+
+      (async function init() {
+        try {
+          const initRes = await rpcSend('ui/initialize', {
+            protocolVersion: '2025-11-25',
+            appInfo: { name: 'KnowWeave Workbench', version: '2.0.0' },
+            capabilities: {}
+          });
+          state.hostCaps = (initRes && initRes.hostCapabilities) || {};
+          applyHostContext(initRes && initRes.hostContext);
+          rpcNotify('ui/notifications/initialized', {});
+          const snap = await callTool('workbench_query_data', { action: 'snapshot', limit: 60 });
+          if (snap && snap.runtime) applySnapshot(snap);
+        } catch (_) {
+          // Graceful standalone preview if opened outside an MCP Apps host.
+          el('status-line').textContent = 'Standalone preview (connect via MCP Apps host for live data)';
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>

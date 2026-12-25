@@ -364,6 +364,11 @@ def execute_mutation_batch(
             page_keys = {Path(mutation["filename"]).stem for mutation in prepared}
             versions = governance_store.canonical_page_versions(page_keys)
             db_store.bind_mutation_versions(outbox_ids, versions)
+            tx_conn = db_store.get_connection()
+            for mutation in prepared:
+                m_key = Path(mutation["filename"]).stem
+                m_op = "delete" if mutation["mutation_type"] == "delete" else "upsert"
+                db_store.append_change_log(tx_conn, "wiki", m_key, m_op, versions.get(m_key, ""))
             if canonical_callback is not None:
                 canonical_callback()
                 if governance_store.canonical_page_versions(page_keys) != versions:

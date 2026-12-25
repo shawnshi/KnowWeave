@@ -65,7 +65,9 @@ def test_timeline_contract_matches_the_real_interface_and_authority():
     import ast
     tree = ast.parse((ROOT / 'vector_lake/mcp_server.py').read_text(encoding='utf-8'))
     definition = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'search_timeline')
-    assert [argument.arg for argument in definition.args.args] == ['entity_name', 'action', 'limit']
+    assert [argument.arg for argument in definition.args.args] == [
+        'entity_name', 'action', 'limit', 'domain', 'date_from', 'date_to', 'subject_id'
+    ]
     body = skill('vector-lake-timeline')
     assert '<thought>' not in body and 'invoke_subagent' not in body and 'FABLE' not in body
     assert '不自动建 scratch' in body and '不是物理隔离' in body

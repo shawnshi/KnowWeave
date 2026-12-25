@@ -31,7 +31,7 @@ def _make_skills_server(*, scope: str | None = None, skills_dir: Path | None = N
     return FastMCP("knowweave-skills-test", providers=[provider] if provider is not None else [])
 
 
-def test_default_mcp_server_advertises_sep2640_and_exposes_13_mcp_skills():
+def test_default_mcp_server_advertises_sep2640_and_exposes_15_mcp_skills():
     async def run():
         async with Client(mcp_server.mcp, extensions=[SkillsClientExtension()]) as client:
             caps = client.session.server_capabilities
@@ -45,11 +45,11 @@ def test_default_mcp_server_advertises_sep2640_and_exposes_13_mcp_skills():
             return skills, tools
 
     skills, tools = asyncio.run(run())
-    assert len(tools) == 23
+    assert len(tools) == 27
 
     all_on_disk = {p.parent.name for p in SKILLS_ROOT.glob("*/SKILL.md")}
     expected_names = all_on_disk - mcp_skills.CLI_DEPENDENT_SKILLS
-    assert len(expected_names) == 13
+    assert len(expected_names) == 15
 
     returned_names = {entry.frontmatter.name for entry in skills}
     assert returned_names == expected_names
@@ -180,9 +180,9 @@ def test_runtime_identity_and_doctor_observe_sep2640_skills():
     assert ext["status"] == "active"
     assert ext["protocol"] == mcp_skills.SEP_2640_EXTENSION_ID
     assert ext["scope"] == "mcp"
-    assert ext["loaded_count"] == 13
-    assert ext["excluded_count"] == 7
+    assert ext["loaded_count"] == 15
+    assert ext["excluded_count"] == 5
     assert len(ext["catalog_digest"]) == 64
 
     doctor_out = mcp_server.doctor_vector_lake()
-    assert "[OK] MCP Skills (SEP-2640): scope=mcp reload=False exposed=13 (13 MCP-native, 7 CLI-gated)" in doctor_out
+    assert "[OK] MCP Skills (SEP-2640): scope=mcp reload=False exposed=15 (15 MCP-native, 5 CLI-gated)" in doctor_out

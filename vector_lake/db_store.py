@@ -1253,6 +1253,10 @@ _SCHEMA_SENTINELS: tuple[str, ...] = (
     "cache_revisions",
     "claim_relation_links",
     "om_relation_links",
+    "idx_gov_queue_status_type",
+    "change_log",
+    "document_locators",
+    "claim_metrics",
 )
 
 
@@ -1671,7 +1675,7 @@ def _schema_is_complete(db_path: Path) -> bool:
         conn = sqlite3.connect(str(db_path), timeout=1.0)
         present = {
             str(row[0])
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view', 'index')")
         }
     except sqlite3.Error:
         return False
@@ -1886,6 +1890,44 @@ def get_cache_revision(conn: sqlite3.Connection, scope: str) -> int | None:
     return int(row[0]) if row is not None else 0
 
 
+def append_change_log(
+    conn: sqlite3.Connection,
+    scope: str,
+    entity_key: str,
+    op: str,
+    payload_hash: str = "",
+) -> int:
+    """Append one logical mutation event to the monotonic ``change_log`` stream."""
+    cur = conn.execute(
+        "INSERT INTO change_log (scope, entity_key, op, payload_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (
+            str(scope),
+            str(entity_key),
+            str(op),
+            str(payload_hash or ""),
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def latest_commit_seq(conn: sqlite3.Connection | None = None, scope: str | None = None) -> int:
+    """Return the highest ``commit_seq`` overall or for one ``scope``."""
+    target = conn or get_connection()
+    try:
+        if scope:
+            row = target.execute(
+                "SELECT COALESCE(MAX(commit_seq), 0) FROM change_log WHERE scope = ?",
+                (str(scope),),
+            ).fetchone()
+        else:
+            row = target.execute("SELECT COALESCE(MAX(commit_seq), 0) FROM change_log").fetchone()
+        return int(row[0] or 0) if row is not None else 0
+    except sqlite3.OperationalError:
+        return 0
+
+
 def optimize_database(conn: sqlite3.Connection | None = None) -> None:
     """Refresh SQLite query planner statistics when the connection is writable."""
     conn = conn or get_connection()
@@ -2080,6 +2122,14 @@ def _init_db_once(db_key: str):
                 updated_at TEXT
             )
         """)
+        try:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_gov_queue_status_type "
+                "ON governance_queue(json_extract(data_json, '$.status'), json_extract(data_json, '$.type'), updated_at DESC)"
+            )
+        except sqlite3.OperationalError as e:
+            import logging
+            logging.getLogger("vector-lake-db").warning(f"Could not create governance queue index: {e}")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS mutation_outbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2390,6 +2440,66 @@ def _init_db_once(db_key: str):
             import logging
             logging.getLogger("vector-lake-db").warning(f"Could not create JSON expression indexes: {e}")
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS change_log (
+                commit_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                op TEXT NOT NULL,
+                payload_hash TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_change_log_scope_seq "
+            "ON change_log(scope, commit_seq)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS document_locators (
+                locator_id TEXT PRIMARY KEY,
+                source_sha256 TEXT NOT NULL,
+                raw_path TEXT NOT NULL,
+                converted_path TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                section_ref TEXT NOT NULL,
+                line_start INTEGER NOT NULL,
+                line_end INTEGER NOT NULL,
+                text_preview TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_doc_locators_sha "
+            "ON document_locators(source_sha256, line_start)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS claim_metrics (
+                metric_row_id TEXT PRIMARY KEY,
+                claim_id TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                metric_key TEXT NOT NULL,
+                value_num REAL NOT NULL,
+                raw_value TEXT NOT NULL,
+                unit TEXT NOT NULL,
+                period TEXT NOT NULL DEFAULT '',
+                domain TEXT NOT NULL DEFAULT '',
+                source_key TEXT NOT NULL DEFAULT '',
+                support_status TEXT NOT NULL DEFAULT 'declared-source',
+                updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claim_metrics_entity "
+            "ON claim_metrics(entity_key, metric_key, period)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claim_metrics_domain "
+            "ON claim_metrics(metric_key, domain, period)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claim_metrics_claim "
+            "ON claim_metrics(claim_id)"
+        )
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS cache_revisions (
                 scope TEXT PRIMARY KEY,
                 rev INTEGER NOT NULL DEFAULT 0
@@ -2398,6 +2508,8 @@ def _init_db_once(db_key: str):
         for tbl, scope, suffix in (
             ("page_index_nodes", "page_index_nodes", "page_nodes"),
             ("operational_memory", "operational_memory", "om"),
+            ("operational_memory_gram_state", "memory_gram", "om_gram_state"),
+            ("operational_memory_gram_dirty", "memory_gram", "om_gram_dirty"),
             ("timeline_events", "timeline", "tl_events"),
             ("entities", "timeline", "tl_entities"),
         ):
@@ -3613,10 +3725,10 @@ def claim_mutation_outbox(limit: int = 50, lease_seconds: int = 120, *, lease_ow
     if (
         conn.execute(
             "SELECT 1 FROM mutation_outbox WHERE "
-            "(status='pending' AND julianday(COALESCE(available_at,created_at))<=julianday(?)) "
-            "OR (status='processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until)<=julianday(?))) "
+            "(status='pending' AND ((available_at IS NOT NULL AND available_at <= ?) OR (available_at IS NULL AND created_at <= ?))) "
+            "OR (status='processing' AND (lease_until IS NULL OR lease_until <= ?)) "
             "LIMIT 1",
-            (now_probe, now_probe),
+            (now_probe, now_probe, now_probe),
         ).fetchone()
         is None
     ):
@@ -3631,15 +3743,15 @@ def claim_mutation_outbox(limit: int = 50, lease_seconds: int = 120, *, lease_ow
             "UPDATE mutation_outbox SET status='failed', "
             "last_error=COALESCE(NULLIF(last_error,''), 'Processing lease expired at max attempts'), "
             "lease_until=NULL, lease_owner=NULL, lease_token=NULL "
-            "WHERE status='processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until)<=julianday(?)) "
+            "WHERE status='processing' AND (lease_until IS NULL OR lease_until <= ?) "
             "AND COALESCE(attempt_count,0) >= ?",
             (now, attempt_cap),
         )
-        rows = conn.execute("SELECT old.id FROM mutation_outbox old WHERE ((status='pending' AND julianday(COALESCE(available_at,created_at))<=julianday(?)) "
-                            "OR (status='processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until)<=julianday(?)))) "
+        rows = conn.execute("SELECT old.id FROM mutation_outbox old WHERE ((status='pending' AND ((available_at IS NOT NULL AND available_at <= ?) OR (available_at IS NULL AND created_at <= ?))) "
+                            "OR (status='processing' AND (lease_until IS NULL OR lease_until <= ?))) "
                             "AND NOT EXISTS (SELECT 1 FROM mutation_outbox newer WHERE newer.filename IS old.filename AND "
                             "(newer.projection_generation>old.projection_generation OR (newer.projection_generation=old.projection_generation AND newer.id>old.id))) "
-                            "ORDER BY old.id LIMIT ?", (now, now, max(1, int(limit)))).fetchall()
+                            "ORDER BY old.id LIMIT ?", (now, now, now, max(1, int(limit)))).fetchall()
         claimed = []
         for row in rows:
             conn.execute("UPDATE mutation_outbox SET status='processing',attempt_count=COALESCE(attempt_count,0)+1,started_at=?,lease_until=?, "
@@ -4107,10 +4219,10 @@ def claim_pending_jobs(limit: int = 10, lease_seconds: int = 300) -> list[dict]:
     if (
         conn.execute(
             "SELECT 1 FROM jobs WHERE task_type != 'ingest_recompile' AND "
-            "((status IN ('queued', 'failed') AND retries < ? AND julianday(COALESCE(available_at, created_at)) <= julianday(?)) "
-            "OR (status = 'dispatched' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?)))) "
+            "((status IN ('queued', 'failed') AND retries < ? AND ((available_at IS NOT NULL AND available_at <= ?) OR (available_at IS NULL AND created_at <= ?))) "
+            "OR (status = 'dispatched' AND (lease_until IS NULL OR lease_until <= ?))) "
             "LIMIT 1",
-            (MAX_INGEST_ATTEMPTS, now_probe, now_probe),
+            (MAX_INGEST_ATTEMPTS, now_probe, now_probe, now_probe),
         ).fetchone()
         is None
     ):
@@ -4121,10 +4233,10 @@ def claim_pending_jobs(limit: int = 10, lease_seconds: int = 300) -> list[dict]:
         lease_until = (now_dt + timedelta(seconds=max(1, lease_seconds))).isoformat()
         rows = conn.execute(
             "SELECT job_id FROM jobs WHERE task_type != 'ingest_recompile' AND "
-            "((status IN ('queued', 'failed') AND retries < ? AND julianday(COALESCE(available_at, created_at)) <= julianday(?)) "
-            "OR (status = 'dispatched' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?)))) "
+            "((status IN ('queued', 'failed') AND retries < ? AND ((available_at IS NOT NULL AND available_at <= ?) OR (available_at IS NULL AND created_at <= ?))) "
+            "OR (status = 'dispatched' AND (lease_until IS NULL OR lease_until <= ?))) "
             "ORDER BY created_at ASC LIMIT ?",
-            (MAX_INGEST_ATTEMPTS, now, now, max(1, int(limit))),
+            (MAX_INGEST_ATTEMPTS, now, now, now, max(1, int(limit))),
         ).fetchall()
         job_ids = [row["job_id"] for row in rows]
         if not job_ids:
@@ -4228,7 +4340,7 @@ def claim_subagent_jobs(
         conn.execute(
             "SELECT 1 FROM jobs WHERE task_type IN ('ingest', 'ingest_recompile') AND "
             "(status = 'awaiting_subagent' OR "
-            "(status = 'subagent_processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?)))) "
+            "(status = 'subagent_processing' AND (lease_until IS NULL OR lease_until <= ?))) "
             "LIMIT 1",
             (now_probe,),
         ).fetchone()
@@ -4247,7 +4359,7 @@ def claim_subagent_jobs(
         rows = conn.execute(
             "SELECT job_id FROM jobs WHERE task_type IN ('ingest', 'ingest_recompile') AND "
             "(status = 'awaiting_subagent' OR "
-            "(status = 'subagent_processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?)))) "
+            "(status = 'subagent_processing' AND (lease_until IS NULL OR lease_until <= ?))) "
             "ORDER BY created_at ASC LIMIT ?",
             (now, max(1, int(limit))),
         ).fetchall()
@@ -4262,7 +4374,7 @@ def claim_subagent_jobs(
                 "lease_owner = ?, lease_token = ?, "
                 "lease_generation = COALESCE(lease_generation, 0) + 1, updated_at = ? "
                 "WHERE job_id = ? AND (status = 'awaiting_subagent' OR "
-                "(status = 'subagent_processing' AND (julianday(lease_until) IS NULL OR julianday(lease_until) <= julianday(?))))",
+                "(status = 'subagent_processing' AND (lease_until IS NULL OR lease_until <= ?)))",
                 (lease_until, owner, lease_token, now, job_id, now),
             )
             if cursor.rowcount != 1:
@@ -4383,7 +4495,7 @@ def expire_stale_subagent_jobs(max_age_seconds: int = 86400) -> int:
         now_str = now_dt.isoformat()
         expiring = conn.execute(
             "SELECT payload, retries, lease_generation FROM jobs "
-            "WHERE status = 'awaiting_subagent' AND julianday(updated_at) < julianday(?)",
+            "WHERE status = 'awaiting_subagent' AND updated_at < ?",
             (cutoff,),
         ).fetchall()
         cursor = conn.execute(
@@ -4391,7 +4503,7 @@ def expire_stale_subagent_jobs(max_age_seconds: int = 86400) -> int:
             "retries = retries + CASE WHEN COALESCE(lease_generation, 0) > 0 THEN 1 ELSE 0 END, "
             "error_msg = 'Subagent task packet expired before finalization', updated_at = ?, "
             "available_at = ?, lease_until = NULL, lease_owner = NULL, lease_token = NULL "
-            "WHERE status = 'awaiting_subagent' AND julianday(updated_at) < julianday(?)",
+            "WHERE status = 'awaiting_subagent' AND updated_at < ?",
             (now_str, now_str, cutoff),
         )
         for row in expiring:

@@ -2164,8 +2164,12 @@ def search_operational_memory(
     _gram_context: tuple | None = None,
     _now=None,
     *, _display_groups: bool = False,
+    as_of: str | None = None,
 ) -> list[dict]:
     """Rank operational memory for ``query``.
+
+    When ``as_of`` is supplied, delegates to bi-temporal snapshot evaluation
+    (:func:`vector_lake.bitemporal_memory.query_memory_as_of`).
 
     ``_gram_context`` is ``(df, total_docs, relevance)`` from :func:`gram_context`, for a caller that
     runs several windows over one corpus: the Memory Packet asks for the active and the
@@ -2174,6 +2178,16 @@ def search_operational_memory(
     """
     if top_k <= 0:
         raise ValueError('top_k must be positive')
+    if as_of:
+        from vector_lake import bitemporal_memory
+        return bitemporal_memory.query_memory_as_of(
+            query,
+            as_of=as_of,
+            domain=domain,
+            cluster=cluster,
+            memory_types=memory_types,
+            top_k=top_k,
+        )
     allowed_types = _normalize_memory_types(memory_types)
     now = _now or _memory_now()
     terms = _query_terms(query)

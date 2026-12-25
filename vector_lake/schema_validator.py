@@ -185,7 +185,14 @@ def canonical_domain(domain: str | None) -> str:
     that decides whether a search returns a page, and a copy there is how a vocabulary splits.
     """
     value = str(domain or "").strip()
-    return DOMAIN_ALIASES.get(value, value)
+    if value in DOMAIN_ALIASES:
+        return DOMAIN_ALIASES[value]
+    # Pure lookup only: never resolve ambient memory roots from inside schema validation.
+    from vector_lake import ontology_registry
+    custom = ontology_registry.get_loaded_custom_ontology()
+    if custom is not None:
+        return custom["domain_aliases"].get(value, value)
+    return value
 
 
 def is_registered_domain(domain: str) -> bool:
@@ -197,7 +204,13 @@ def is_registered_domain(domain: str) -> bool:
     legacy-field migration is a separate reviewable pass (see ``VALID_DOMAINS``).
     """
     canonical = canonical_domain(domain)
-    return canonical in VALID_DOMAINS or canonical in DOMAIN_VERTICALS
+    if canonical in VALID_DOMAINS or canonical in DOMAIN_VERTICALS:
+        return True
+    from vector_lake import ontology_registry
+    custom = ontology_registry.get_loaded_custom_ontology()
+    if custom is not None:
+        return canonical in custom["domains"] or canonical in custom["verticals"]
+    return False
 
 
 def category_shape_violation(frontmatter: dict, filename: str) -> str | None:
@@ -614,9 +627,15 @@ def validate_schema(
 
         # Metric Constraint
         metric_matches = asserted_metric_keys(section_1_text)
+        allowed_metrics = CONTROLLED_METRICS
+        if metric_matches:
+            from vector_lake import ontology_registry
+            custom = ontology_registry.get_loaded_custom_ontology()
+            if custom is not None:
+                allowed_metrics = frozenset(custom["metrics"].keys())
         for m in metric_matches:
-            if m.strip() not in CONTROLLED_METRICS:
-                raise SchemaViolationException(f"Schema Violation: Invalid Metric key '{m.strip()}'. Allowed keys: {sorted(CONTROLLED_METRICS)}.")
+            if m.strip() not in allowed_metrics:
+                raise SchemaViolationException(f"Schema Violation: Invalid Metric key '{m.strip()}'. Allowed keys: {sorted(allowed_metrics)}.")
 
         # Metrics are hard evidence.  A number without an auditable primary
         # source is not allowed to alter the Compiled Truth read model.

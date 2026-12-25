@@ -57,6 +57,15 @@ def _runner_paused_or_open() -> str | None:
     return None
 
 
+def _dispatch_batch_size() -> int:
+    import os
+    raw = os.environ.get("VECTOR_LAKE_DISPATCH_BATCH_SIZE", "8")
+    try:
+        return max(1, min(32, int(str(raw).strip() or "8")))
+    except ValueError:
+        return 8
+
+
 def process_jobs():
     from vector_lake.tool_ingest import requeue_legacy_ingest_jobs, refresh_ingest_dispatch_payload
 
@@ -70,7 +79,7 @@ def process_jobs():
     # the claim and the mark hid the job for the rest of that hour -- observed 2026-09-19: one job
     # sat ``dispatched`` for 45 minutes after a daemon restart it could not have been part of.  The
     # long lease belongs where the slow work is, i.e. the runner's claim on ``awaiting_subagent``.
-    jobs = claim_pending_jobs(limit=1, lease_seconds=120)
+    jobs = claim_pending_jobs(limit=_dispatch_batch_size(), lease_seconds=120)
     if not jobs:
         return
 

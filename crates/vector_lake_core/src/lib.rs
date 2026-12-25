@@ -14,6 +14,7 @@ mod page_engine;
 mod text_similarity;
 mod timeline_engine;
 mod tokenizer;
+mod vector_engine;
 
 #[pyfunction]
 fn version() -> &'static str {
@@ -99,6 +100,10 @@ fn vector_lake_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // 模块 10: Page/FTS 内存倒排 BM25 引擎
     m.add_class::<page_engine::PageRamIndex>()?;
     m.add_class::<page_engine::PageRamIndexBuilder>()?;
+
+    // 模块 11: 紧凑 SQ8 + Binary POPCNT 向量引擎 (VLK3)
+    m.add_class::<vector_engine::CompactVectorIndex>()?;
+    m.add_class::<vector_engine::CompactVectorIndexBuilder>()?;
 
     Ok(())
 }

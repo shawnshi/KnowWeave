@@ -147,8 +147,11 @@ def _resolve_locked(item_id: str, resolution: str = "skip", change_manifest: dic
     for item in queue["items"]:
         if item.get("item_id") != item_id:
             continue
-        # We allow re-resolving if it's already resolved but we need to re-apply the merge
-        if item.get("status") != "pending" and not (item.get("status") == "resolved" and resolution == "merge"):
+        # Allow resolving pending items, legacy untyped (None/empty) items for non-merge triage,
+        # and re-applying an already-resolved merge that was never physically executed.
+        raw_status = item.get("status")
+        is_untyped_triage = raw_status in (None, "") and resolution in {"skip", "acknowledge", "defer", "dismiss"}
+        if raw_status != "pending" and not is_untyped_triage and not (raw_status == "resolved" and resolution == "merge"):
             continue
         
         # ACTUALLY PERFORM THE MERGE LOGIC HERE IF RESOLUTION IS MERGE

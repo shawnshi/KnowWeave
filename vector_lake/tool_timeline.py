@@ -756,11 +756,100 @@ def _timeline_period_note(rows) -> str:
     return ""
 
 
-def search_timeline_events(entity_name: str | None = None, action: str | None = None, limit: int = 10) -> str:
+_ISO_BOUND_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
+
+
+def _validate_timeline_date_bound(value: str | None, label: str) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    m = _ISO_BOUND_RE.fullmatch(text)
+    if not m:
+        raise ValueError(f"{label} must be YYYY, YYYY-MM, or YYYY-MM-DD (got {text!r})")
+    year = int(m.group(1))
+    month = int(m.group(2)) if m.group(2) else 1
+    day = int(m.group(3)) if m.group(3) else 1
+    try:
+        date(year, month, day)
+    except ValueError as exc:
+        raise ValueError(f"{label} is not a valid calendar date: {text!r}") from exc
+    return text
+
+
+def _timeline_domain_entity_keys(conn, domain: str) -> tuple[set[str], set[str]]:
+    """Return (entity_ids, page_keys) belonging to exact canonical ``domain``."""
+    from vector_lake.schema_validator import canonical_domain
+
+    target = canonical_domain(domain).lower()
+    entity_ids: set[str] = set()
+    page_keys: set[str] = set()
+    try:
+        for row in conn.execute("SELECT node_key, domain FROM page_index_nodes"):
+            if canonical_domain(row[1]).lower() == target:
+                page_keys.add(str(row[0]))
+    except Exception:
+        pass
+    try:
+        for row in conn.execute("SELECT entity_id, f_page_key, data_json FROM entities"):
+            raw = row[2]
+            if not raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if canonical_domain(d.get("domain")).lower() == target:
+                entity_ids.add(str(row[0]))
+                if row[1]:
+                    page_keys.add(str(row[1]))
+    except Exception:
+        pass
+    return entity_ids, page_keys
+
+
+def _date_in_range(event_date_val: str | None, date_from: str | None, date_to: str | None) -> bool:
+    if not date_from and not date_to:
+        return True
+    if not event_date_val:
+        return False
+    ord_val = _timeline_date_order(event_date_val)
+    if not ord_val:
+        return False
+    if date_from:
+        lo = date_from if len(date_from) == 10 else (f"{date_from}-01" if len(date_from) == 7 else f"{date_from}-01-01")
+        if ord_val < lo:
+            return False
+    if date_to:
+        if len(date_to) == 10:
+            hi = date_to
+        elif len(date_to) == 7:
+            y, mo = int(date_to[:4]), int(date_to[5:7])
+            hi = date(y, mo, calendar.monthrange(y, mo)[1]).isoformat()
+        else:
+            hi = f"{date_to}-12-31"
+        if ord_val > hi:
+            return False
+    return True
+
+
+def search_timeline_events(
+    entity_name: str | None = None,
+    action: str | None = None,
+    limit: int = 10,
+    *,
+    domain: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    subject_id: str | None = None,
+) -> str:
     """Search mentions in the timeline projection, falling back to claims if it drifts.
 
     entity_name matches subject IDs/titles or description mentions, not a strict subject
     chronology. Canonical fallback uses the same subject/title/description mention filter.
+    Optional ``domain``, ``date_from``, ``date_to``, and exact ``subject_id`` narrow results
+    identically on both indexed and canonical fallback paths.
     Source claims and dates are reported, not independently verified by this tool.
 
     ``sentiment`` is deliberately not a parameter.  The projection still stores the column
@@ -769,23 +858,50 @@ def search_timeline_events(entity_name: str | None = None, action: str | None = 
     everything or nothing while reading as if it discriminated.  The column stays for a
     future producer; the parameter comes back with it.
     """
-    scope_query = (str(entity_name or "").strip() or str(action or "").strip() or "timeline")[:retrieval_runtime.MAX_QUERY_CHARS]
+    norm_domain = str(domain or "").strip() or None
+    norm_subject = str(subject_id or "").strip() or None
+    norm_from = _validate_timeline_date_bound(date_from, "date_from")
+    norm_to = _validate_timeline_date_bound(date_to, "date_to")
+    if norm_from and norm_to and norm_from > norm_to:
+        raise ValueError("date_from must not be after date_to")
+    scope_query = (str(entity_name or "").strip() or str(action or "").strip() or norm_subject or "timeline")[:retrieval_runtime.MAX_QUERY_CHARS]
     with retrieval_runtime.request_scope(scope_query):
         conn = get_connection()
         retrieval_runtime.track_connection(conn)
         with nullcontext(conn) if conn.in_transaction else read_snapshot():
-            return _search_timeline_events(entity_name, action, limit)
+            return _search_timeline_events(
+                entity_name,
+                action,
+                limit,
+                domain=norm_domain,
+                date_from=norm_from,
+                date_to=norm_to,
+                subject_id=norm_subject,
+            )
 
 
-def _search_timeline_events(entity_name, action, limit):
+def _search_timeline_events(entity_name, action, limit, *, domain=None, date_from=None, date_to=None, subject_id=None):
     conn = get_connection()
     cursor = conn.cursor()
+    scoped = bool(domain or date_from or date_to or subject_id)
+    dom_entity_ids, dom_page_keys = _timeline_domain_entity_keys(conn, domain) if domain else (set(), set())
+
+    def _matches_extra(ev_date, ev_entity_id, ev_source_file) -> bool:
+        if subject_id and str(ev_entity_id or "") != subject_id:
+            return False
+        if domain:
+            src_stem = str(ev_source_file or "").replace("\\", "/").rsplit("/", 1)[-1]
+            if src_stem.lower().endswith(".md"):
+                src_stem = src_stem[:-3]
+            if str(ev_entity_id or "") not in dom_entity_ids and src_stem not in dom_page_keys:
+                return False
+        return _date_in_range(ev_date, date_from, date_to)
 
     health = _timeline_projection_health()
     parity = health["parity"]
     readonly = bool(conn.execute("PRAGMA query_only").fetchone()[0])
     if parity["projection"] and not parity["missing"] and not parity["extra"] and not health["payload_mismatches"]:
-        if readonly:
+        if readonly and not scoped:
             with _CACHE_LOCK:
                 fp = _PARITY_CACHE.get("fingerprint")
             ram_idx = _build_timeline_ram_index(conn, fp, bool(health["coarse"])) if fp else None
@@ -806,6 +922,9 @@ def _search_timeline_events(entity_name, action, limit):
             "FROM timeline_events WHERE 1=1"
         )
         params = []
+        if subject_id:
+            query += " AND entity_id = ?"
+            params.append(subject_id)
         if entity_name:
             query += " AND (entity_id LIKE ? OR entity_title LIKE ? OR description LIKE ?)"
             params.extend([f"%{entity_name}%", f"%{entity_name}%", f"%{entity_name}%"])
@@ -821,13 +940,22 @@ def _search_timeline_events(entity_name, action, limit):
         # NULLs sort last for DESC without a computed leading key, so the date index
         # remains usable.  Stable event IDs break ties before LIMIT, including unknown dates.
         order = "timeline_date_order(event_date)" if health["coarse"] else "event_date"
-        query += f" ORDER BY {order} DESC, id ASC LIMIT ?"
-        params.append(max(1, int(limit)))
+        query += f" ORDER BY {order} DESC, id ASC"
+        if not scoped:
+            query += " LIMIT ?"
+            params.append(max(1, int(limit)))
         try:
             cursor.execute(query, params)
-            rows = cursor.fetchall()
+            raw_rows = cursor.fetchall()
         except Exception as e:
             return f"Error executing timeline query: {e}"
+        if scoped:
+            rows = [
+                r for r in raw_rows
+                if _matches_extra(r["event_date"], r["entity_id"], r["source_file"])
+            ][:max(1, int(limit))]
+        else:
+            rows = raw_rows
         if not rows:
             return "No timeline events found matching the criteria."
         return _timeline_period_note(rows) + "\n\n".join(
@@ -904,9 +1032,11 @@ def _search_timeline_events(entity_name, action, limit):
     stable_date = f"timeline_date_order({_sql_stable_date_expr()})"
     query += (
         f" ORDER BY ({stable_date} IS NULL), {stable_date} DESC, "
-        "timeline_event_id(claim_id, claim_text, data_json) ASC LIMIT ?"
+        "timeline_event_id(claim_id, claim_text, data_json) ASC"
     )
-    params.append(max(1, int(limit)))
+    if not scoped:
+        query += " LIMIT ?"
+        params.append(max(1, int(limit)))
     
     try:
         cursor.execute(query, params)
@@ -928,13 +1058,20 @@ def _search_timeline_events(entity_name, action, limit):
 
     results = []
     rendered_events = []
+    max_items = max(1, int(limit))
     for r in decoded_events:
         event = _event_from_claim_row(r, entity_titles)
+        if scoped and not _matches_extra(event.get("event_date"), event.get("entity_id"), event.get("source_file")):
+            continue
         rendered_events.append(event)
         results.append(
             f"[{event['event_date'] or UNKNOWN_DATE_LABEL}] <{event['entity_title'] or event['entity_id']}>\n"
             f"  -> {_display_event_description(str(event['description']))}\n"
             f"  Action: {event['action']} | Source: {event['source_file']}"
         )
+        if len(results) >= max_items:
+            break
+    if not results:
+        return drift_note + "No timeline events found matching the criteria."
 
     return drift_note + _timeline_period_note(rendered_events) + "\n\n".join(results)

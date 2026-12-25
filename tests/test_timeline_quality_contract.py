@@ -185,7 +185,9 @@ def test_actual_mcp_transport_preserves_chronology_and_reports_errors(corpus):
     async def run():
         async with Client(mcp_server.mcp) as client:
             tools = {tool.name: tool for tool in await client.list_tools()}
-            assert set(tools['search_timeline'].input_schema['properties']) == {'entity_name', 'action', 'limit'}
+            assert set(tools['search_timeline'].input_schema['properties']) == {
+                'entity_name', 'action', 'limit', 'domain', 'date_from', 'date_to', 'subject_id',
+            }
             result = await client.call_tool('search_timeline', {'entity_name': 'Target', 'limit': 2})
             text = '\n'.join(block.text for block in result.content if block.type == 'text')
             assert not result.is_error

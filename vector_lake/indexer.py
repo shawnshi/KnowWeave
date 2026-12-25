@@ -46,6 +46,22 @@ vector_lake_core, _CORE_LOAD_ERROR = load_native_core()
 _LAST_CLAIM_TOPOLOGY_WRITE: dict[str, float] = {}
 
 
+def _hot_json_export_enabled() -> bool:
+    raw = os.environ.get("VECTOR_LAKE_HOT_JSON_EXPORT", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def export_graph_snapshots() -> dict:
+    """Explicitly materialize ``index.json`` and ``claim_topology.json`` from canonical SQLite."""
+    out_path = generate_index()
+    claim_path = str(get_claim_graph_path())
+    return {
+        "ok": True,
+        "index_path": str(out_path),
+        "claim_topology_path": claim_path,
+    }
+
+
 def _claim_topology_min_interval_seconds() -> float:
     raw = os.environ.get("VECTOR_LAKE_CLAIM_TOPOLOGY_MIN_INTERVAL_SECONDS")
     if raw is None or not str(raw).strip():
@@ -212,7 +228,13 @@ def _sync_search_index(index_data: dict, bodies: dict, embeddings_map: dict) -> 
     """
     nodes = index_data.get("nodes") or {}
     state = db_store.search_index_state()
-    materialised = db_store.search_index_keys()
+    if state:
+        docsize_count = int(
+            db_store.get_connection().execute("SELECT COUNT(*) FROM wiki_search_index_docsize").fetchone()[0] or 0
+        )
+        materialised = set(state.keys()) if docsize_count == len(state) else db_store.search_index_keys()
+    else:
+        materialised = db_store.search_index_keys()
 
     # Reconcile against the real FTS content, not just the hash ledger: legacy or
     # externally inserted rows have no state entry and would otherwise survive.
@@ -1233,6 +1255,39 @@ def update_index_items(filenames: list[str]):
         raise RuntimeError(f"Canonical index batch aborted; source rows could not be loaded: {detail}")
 
     output_path = str(get_index_path())
+    if not _hot_json_export_enabled():
+        # Hot-JSON offload mode: update SQLite FTS & page_index_nodes directly without rewriting index.json.
+        from vector_lake.db_store import transaction
+
+        touched_nodes: dict[str, dict] = {}
+        with transaction():
+            for filename in valid_filenames:
+                node_key = filename[:-3]
+                node_data = pre_parsed_data.get(node_key)
+                if node_data is None:
+                    db_store.delete_search_index(node_key)
+                    db_store.delete_embedding(node_key)
+                    db_store.get_connection().execute(
+                        "DELETE FROM page_index_nodes WHERE node_key = ?", (node_key,)
+                    )
+                else:
+                    aliases_str = " ".join((node_data.get("aliases") or [])) if isinstance(node_data.get("aliases"), list) else ""
+                    body_text = pre_parsed_bodies.get(node_key, "")
+                    db_store.upsert_search_index(
+                        node_key,
+                        _tokenize_for_fts(node_data.get("title", "")),
+                        _tokenize_for_fts(node_data.get("summary", "")),
+                        _tokenize_for_fts(f"{aliases_str} {body_text}"),
+                        content_hash=_node_content_digest(node_data, body_text),
+                    )
+                    db_store.delete_embedding(node_key)
+                    touched_nodes[node_key] = node_data
+            if touched_nodes:
+                from vector_lake import page_index_projection as _pip
+                conn = db_store.get_connection()
+                rows = [_pip._node_columns(k, v) for k, v in touched_nodes.items()]
+                conn.executemany(_pip._node_insert(), (r + r for r in rows))
+        return
     if not os.path.exists(output_path):
         return generate_index()
 
@@ -1291,10 +1346,17 @@ def update_index_items(filenames: list[str]):
                 # ``pre_parsed_data`` holds the pages this batch is about, so a page introduced by
                 # it is present before its own pass runs.
                 all_nodes_triples = {}
+                all_nodes_links = {}
+                all_nodes_sources = {}
                 for k, v in nodes_for_maps.items():
                     all_nodes_triples[k] = _resolved_triple_weights(
                         (v or {}).get("triples"), alias_map, unique_cores, nodes_for_maps,
                     )
+                    all_nodes_links[k] = {
+                        resolve_link_target(name, alias_map, unique_cores) or name
+                        for name in ((v or {}).get("links") or [])
+                    }
+                    all_nodes_sources[k] = set((v or {}).get("sources") or [])
 
                 for filename in valid_filenames:
                     node_key = filename[:-3]
@@ -1374,22 +1436,33 @@ def update_index_items(filenames: list[str]):
                                 # that used to follow it had been compensating for, which is why a
                                 # link deleted from a page kept its edge (the projection was the
                                 # source of that edge rather than the derivation).
-                                def _resolved(names):
-                                    return {
-                                        resolve_link_target(name, alias_map, unique_cores) or name
-                                        for name in names
-                                    }
-
                                 triples_a = all_nodes_triples[node_key]
-                                
-                                node_links = _resolved(node_data.get("links") or [])
-                                node_sources = set((node_data.get("sources") or []))
+                                node_links = all_nodes_links.get(node_key)
+                                if node_links is None:
+                                    node_links = {
+                                        resolve_link_target(name, alias_map, unique_cores) or name
+                                        for name in (node_data.get("links") or [])
+                                    }
+                                    all_nodes_links[node_key] = node_links
+                                node_sources = all_nodes_sources.get(node_key)
+                                if node_sources is None:
+                                    node_sources = set((node_data.get("sources") or []))
+                                    all_nodes_sources[node_key] = node_sources
                                 for other_key, other_node in all_nodes.items():
                                     if other_key == node_key:
                                         continue
-                                        
-                                    other_links = _resolved(other_node.get("links") or [])
-                                    other_sources = set((other_node.get("sources") or []))
+
+                                    other_links = all_nodes_links.get(other_key)
+                                    if other_links is None:
+                                        other_links = {
+                                            resolve_link_target(name, alias_map, unique_cores) or name
+                                            for name in (other_node.get("links") or [])
+                                        }
+                                        all_nodes_links[other_key] = other_links
+                                    other_sources = all_nodes_sources.get(other_key)
+                                    if other_sources is None:
+                                        other_sources = set((other_node.get("sources") or []))
+                                        all_nodes_sources[other_key] = other_sources
                                     triples_b = all_nodes_triples.get(other_key)
                                     
                                     has_direct = other_key in node_links or node_key in other_links
@@ -1494,6 +1567,8 @@ def refresh_graph_topology_if_dirty() -> bool:
     if db_store.in_write_transaction():
         raise RuntimeError("Index publication must start outside a SQLite transaction")
     output_path = str(get_index_path())
+    if not _hot_json_export_enabled():
+        return False
     if not os.path.exists(output_path):
         generate_index()
         return True

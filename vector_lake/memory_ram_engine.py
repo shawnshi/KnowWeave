@@ -26,6 +26,7 @@ from vector_lake.wiki_utils import get_meta_dir
 log = logging.getLogger("vector-lake-memory-ram")
 
 DEFAULT_MEMORY_RAM_MAX_BYTES = 160 * 1024 * 1024  # 160 MiB
+DEFAULT_MAX_DELTA_DOCS = 2000
 LONG_TERM_CACHE_LIMIT = 512
 LONG_TERM_CACHE_MAX_BYTES = 16 * 1024 * 1024
 PAYLOAD_CACHE_LIMIT = 4096
@@ -50,8 +51,11 @@ class _RamSnapshot:
     long_term_cache: OrderedDict[str, list[tuple[int, int]]]
     payload_cache: OrderedDict[str, tuple[dict, int]]
     om_rev: int | None = None
+    gram_rev: int | None = None
     long_term_cache_bytes: int = 0
     payload_cache_bytes: int = 0
+    delta_cache_key: tuple | None = None
+    delta_cache: dict | None = None
 
 
 def _long_term_entry_bytes(term: str, postings: list[tuple[int, int]]) -> int:
@@ -172,20 +176,99 @@ def _purpose_signature() -> tuple[tuple, float, list[str]]:
     return (meta_dir, boost, tuple(keywords)), boost, keywords
 
 
+def max_delta_docs() -> int:
+    raw = os.environ.get("VECTOR_LAKE_MEMORY_RAM_MAX_DELTA_DOCS")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_MAX_DELTA_DOCS
+    try:
+        return max(0, int(str(raw).strip()))
+    except ValueError:
+        log.warning("Ignoring unparsable VECTOR_LAKE_MEMORY_RAM_MAX_DELTA_DOCS=%r", raw)
+        return DEFAULT_MAX_DELTA_DOCS
+
+
 def _gram_state_stamp(conn: sqlite3.Connection) -> tuple | None:
-    if not gram.ensure_memory_gram_index() or not gram.gram_index_usable():
+    from vector_lake import db_store
+
+    try:
+        if db_store.GRAM_OVERLAY_DROP not in db_store.applied_schema_prunes():
+            return None
+        state = gram.gram_index_state()
+        if not state.get("ready"):
+            if not gram.ensure_memory_gram_index():
+                return None
+            state = gram.gram_index_state()
+        if not state.get("ready"):
+            return None
+        _, live_dirty, _ = gram.dirty_breakdown()
+    except sqlite3.OperationalError:
         return None
-    state = gram.gram_index_state()
-    dirty_total = int(
-        conn.execute("SELECT COUNT(*) FROM operational_memory_gram_dirty").fetchone()[0] or 0
-    )
+    if live_dirty > max_delta_docs():
+        return None
     return (
         int(state.get("base_docs") or 0),
         int(state.get("gram_count") or 0),
         int(state.get("postings_count") or 0),
         str(state.get("updated_at") or ""),
-        dirty_total,
     )
+
+
+def _load_dirty_delta(conn: sqlite3.Connection, snap: _RamSnapshot) -> dict:
+    """Load bounded live/tombstoned rows from ``operational_memory_gram_dirty`` (cached per revision)."""
+    from vector_lake import db_store
+
+    om_rev = db_store.get_cache_revision(conn, "operational_memory")
+    gram_rev = db_store.get_cache_revision(conn, "memory_gram")
+    cache_key = (om_rev, gram_rev)
+    with _LOCK:
+        if om_rev is not None and gram_rev is not None and snap.delta_cache_key == cache_key and snap.delta_cache is not None:
+            return snap.delta_cache
+
+    dirty_rows = conn.execute(
+        "SELECT d.doc, g.memory_id, i.memory_type, "
+        "lower(COALESCE(NULLIF(i.memory_domain, ''), p.domain, '')), "
+        "lower(COALESCE(NULLIF(i.memory_cluster, ''), p.topic_cluster, '')), "
+        "i.key_blob, i.text_blob, i.page_blob, m.data_json "
+        "FROM operational_memory_gram_dirty d "
+        "LEFT JOIN operational_memory_gram_docs g ON g.doc = d.doc "
+        "LEFT JOIN operational_memory_index i ON i.memory_id = g.memory_id "
+        "LEFT JOIN operational_memory m ON m.memory_id = g.memory_id "
+        "LEFT JOIN page_index_nodes p ON p.node_key = i.page_key"
+    ).fetchall()
+
+    tombstone_set: set[int] = set()
+    live_rows: list[dict] = []
+    for row in dirty_rows:
+        doc_id = row[0]
+        if doc_id is not None:
+            tombstone_set.add(int(doc_id))
+        mid = str(row[1] or "")
+        raw_json = row[8]
+        if mid and raw_json is not None and row[5] is not None:
+            try:
+                item = json.loads(raw_json)
+            except (TypeError, ValueError):
+                continue
+            live_rows.append({
+                "memory_id": mid,
+                "memory_type": str(row[2] or item.get("memory_type") or "fact").lower(),
+                "domain": str(row[3] or "").lower(),
+                "cluster": str(row[4] or "").lower(),
+                "key_blob": str(row[5] or ""),
+                "text_blob": str(row[6] or ""),
+                "page_blob": str(row[7] or ""),
+                "item": item,
+                "raw_len": len(raw_json),
+            })
+
+    delta = {
+        "tombstone_docs": sorted(tombstone_set),
+        "live_rows": live_rows,
+    }
+    with _LOCK:
+        snap.delta_cache_key = cache_key
+        snap.delta_cache = delta
+    return delta
 
 
 def _connection_stamp(conn: sqlite3.Connection, gram_stamp: tuple, om_foot: tuple[int, int]) -> tuple:
@@ -297,28 +380,47 @@ def _acquire_snapshot(conn: sqlite3.Connection, *, allow_read_tx: bool = False):
         dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
         tc = int(conn.total_changes)
         sv = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        from vector_lake import db_store
         om_rev = db_store.get_cache_revision(conn, "operational_memory")
+        gram_rev = db_store.get_cache_revision(conn, "memory_gram")
         snap = _SNAPSHOT
         if snap is not None and snap.db_identity == db_id and snap.purpose_key == purpose_key:
             bound = _BINDINGS.get(conn)
             if bound is not None and bound == (dv, tc, sv, snap.stamp[3]):
                 _BINDINGS.move_to_end(conn)
                 return snap, purpose_boost
-            # First use on this connection or connection/external write occurred:
-            # verify live gram usability and operational_memory footprint before reusing.
+            # Fast-path: when scoped revision triggers exist and neither operational_memory
+            # nor gram tables changed, skip the COUNT(*) footprint and dirty scans completely.
+            if (
+                om_rev is not None
+                and gram_rev is not None
+                and snap.om_rev == om_rev
+                and getattr(snap, "gram_rev", None) == gram_rev
+            ):
+                _BINDINGS[conn] = (dv, tc, sv, snap.stamp[3])
+                _BINDINGS.move_to_end(conn)
+                while len(_BINDINGS) > MAX_CONNECTION_BINDINGS:
+                    _BINDINGS.popitem(last=False)
+                return snap, purpose_boost
+            # First use on this connection or relevant write occurred:
+            # verify live gram base usability (allowing bounded dirty delta) before reusing.
             gram_stamp = _gram_state_stamp(conn)
             if gram_stamp is None:
                 _SNAPSHOT = None
                 _BINDINGS.clear()
                 return None, purpose_boost
-            om_foot = _om_footprint(conn)
-            if snap.stamp[3] == (gram_stamp, om_foot):
+            if snap.stamp[3][0] == gram_stamp:
                 if om_rev is not None:
                     if snap.om_rev != om_rev:
                         snap.payload_cache.clear()
+                        snap.delta_cache = None
+                        snap.delta_cache_key = None
                         snap.om_rev = om_rev
                 elif (dv, tc, sv) != (snap.stamp[0], snap.stamp[1], snap.stamp[2]):
                     snap.payload_cache.clear()
+                    snap.delta_cache = None
+                    snap.delta_cache_key = None
+                snap.gram_rev = gram_rev
                 _BINDINGS[conn] = (dv, tc, sv, snap.stamp[3])
                 _BINDINGS.move_to_end(conn)
                 while len(_BINDINGS) > MAX_CONNECTION_BINDINGS:
@@ -347,6 +449,7 @@ def _acquire_snapshot(conn: sqlite3.Connection, *, allow_read_tx: bool = False):
                     long_term_cache=OrderedDict(),
                     payload_cache=OrderedDict(),
                     om_rev=om_rev,
+                    gram_rev=gram_rev,
                 )
                 _SNAPSHOT = loaded_snap
                 _BINDINGS[conn] = (dv, tc, sv, loaded_snap.stamp[3])
@@ -355,6 +458,7 @@ def _acquire_snapshot(conn: sqlite3.Connection, *, allow_read_tx: bool = False):
         built = _build_snapshot(conn, core, db_id, max_bytes, purpose_key, purpose_keywords)
         if built is not None:
             built.om_rev = om_rev
+            built.gram_rev = gram_rev
         _SNAPSHOT = built
         if built is not None:
             _BINDINGS[conn] = (built.stamp[0], built.stamp[1], built.stamp[2], built.stamp[3])
@@ -564,11 +668,36 @@ def search_memory_ram(
     if snap is None:
         return None
 
+    delta = _load_dirty_delta(conn, snap)
+    tombstone_docs = delta["tombstone_docs"]
+    raw_delta_rows = delta["live_rows"]
+
     domain_aliases = store._scope_domain_aliases(domain) if domain else []
-    domain_ids, cluster_id, empty_scope, total_docs = snap.index.resolve_scope(
-        domain_aliases, cluster
+    alias_set = {a.lower() for a in domain_aliases} if domain_aliases else None
+    cluster_lc = cluster.lower() if cluster else None
+    scoped_delta_rows = [
+        row for row in raw_delta_rows
+        if (alias_set is None or row["domain"] in alias_set)
+        and (cluster_lc is None or row["cluster"] == cluster_lc)
+    ]
+
+    all_terms = [t for t in terms if t]
+    delta_df: dict[str, int] = {}
+    if scoped_delta_rows and all_terms:
+        for term in all_terms:
+            hit_count = sum(
+                1 for row in scoped_delta_rows
+                if term in row["key_blob"] or term in row["text_blob"] or term in row["page_blob"]
+            )
+            if hit_count:
+                delta_df[term] = hit_count
+    delta_total = len(scoped_delta_rows)
+
+    domain_ids, cluster_id, empty_scope, base_total = snap.index.resolve_scope(
+        domain_aliases, cluster, tombstone_docs=tombstone_docs or None
     )
-    if empty_scope or total_docs == 0:
+    total_docs = base_total
+    if (empty_scope or total_docs == 0) and delta_total == 0:
         return [[] for _ in windows]
 
     orig_limits = [top_k for top_k, _, _ in windows]
@@ -588,7 +717,6 @@ def search_memory_ram(
         for eff_k, (_, include_history, allowed_types) in zip(eff_limits, windows)
     ]
 
-    all_terms = [t for t in terms if t]
     short_terms = [t for t in all_terms if len(t) <= 2]
     long_terms = [t for t in all_terms if len(t) > 2]
     long_postings = _resolve_long_term_postings(conn, snap, long_terms) if long_terms else []
@@ -615,6 +743,9 @@ def search_memory_ram(
             entity_page,
             entity_id,
             fact_entity is not None,
+            tombstone_docs=tombstone_docs or None,
+            delta_df=delta_df or None,
+            delta_total=delta_total,
         )
     )
     if fact_overflow:
@@ -626,6 +757,8 @@ def search_memory_ram(
         for mid, _ in candidates:
             needed_ids.append(mid)
     payloads = _fetch_payloads_by_memory_id(conn, needed_ids, snap=snap) if needed_ids else {}
+    for row in scoped_delta_rows:
+        payloads[row["memory_id"]] = (row["item"], row["raw_len"])
 
     precomputed_current: dict[str, tuple[dict, int]] | None = None
     if len(windows) > 1 and payloads:
@@ -687,6 +820,13 @@ def search_memory_ram(
                     item, raw_len = active_payloads[mid]
                     ordered_items.append(item)
                     window_bytes += raw_len
+            for row in scoped_delta_rows:
+                mid = row["memory_id"]
+                if mid not in seen and mid in active_payloads:
+                    seen.add(mid)
+                    item, raw_len = active_payloads[mid]
+                    ordered_items.append(item)
+                    window_bytes += raw_len
 
         scored = store.score_memory_items(
             ordered_items,
@@ -712,7 +852,9 @@ def search_memory_ram(
         "passes": 1,
         "retained_rows": retained_rows,
         "retained_bytes": retained_bytes,
-        "source": "ram",
+        "delta_docs": delta_total,
+        "tombstones": len(tombstone_docs),
+        "source": "ram_delta" if (delta_total or tombstone_docs) else "ram",
     })
     return results
 

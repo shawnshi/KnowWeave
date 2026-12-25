@@ -65,11 +65,19 @@ def test_noniterable_listing_preserves_fallback_behavior():
 
 def test_timeline_nullable_annotation_matches_existing_none_forwarding():
     hints = get_type_hints(tool_timeline.search_timeline_events)
-    assert NoneType in get_args(hints['entity_name'])
-    assert NoneType in get_args(hints['action'])
-    with patch('vector_lake.mcp_server.search_timeline_events', return_value='stub') as delegate:
+    for name in ('entity_name', 'action', 'domain', 'date_from', 'date_to', 'subject_id'):
+        assert NoneType in get_args(hints[name])
+    with patch('vector_lake.tool_timeline.search_timeline_events', return_value='stub') as delegate:
         assert mcp_server.search_timeline() == 'stub'
-    delegate.assert_called_once_with(entity_name=None, action=None, limit=10)
+    delegate.assert_called_once_with(
+        entity_name=None,
+        action=None,
+        limit=10,
+        domain=None,
+        date_from=None,
+        date_to=None,
+        subject_id=None,
+    )
 
 
 def test_review_none_manifest_contract_is_not_changed():
@@ -120,7 +128,7 @@ def test_visualize_default_and_explicit_none_preserve_runtime_dispatch():
 
 def test_registered_surface_count_and_nullable_visualizer_schema():
     listed = asyncio.run(mcp_server.mcp.list_tools())
-    assert len(listed) == 23
+    assert len(listed) == 27
     assert any(tool.name == 'get_relations' for tool in listed)
     assert any(tool.name == 'get_mutation_status' for tool in listed)
     field = next(t for t in listed if t.name == 'visualize_vector_lake').parameters['properties']['output_dir']

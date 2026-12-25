@@ -244,17 +244,13 @@ pub fn prepared_personalized_pagerank(
         // 键集——每轮初始化为全部 adj 键，累积阶段又会把邻居（哪怕质量是 0.0）插进去。
         // 只按分数判存在会丢掉“零分但存在”的项，边界用例已抓到这一点（种子完全不在图里时，
         // 旧函数仍会把零分节点的邻居以 0.0 分返回）。
-        let mut seed_mask = vec![false; node_count];
-        let mut cur = vec![0.0f64; node_count];
-        let mut cur_present = vec![false; node_count];
         let mut seeds_in_adj: Vec<usize> = Vec::new();
+        let mut initial_in_graph: Vec<usize> = Vec::new();
         let mut unknown_seed_count: usize = 0;
         for seed in &seed_set {
             if let Some(&i) = index.index_of.get(seed.as_str()) {
                 let idx = i as usize;
-                seed_mask[idx] = true;
-                cur[idx] = 1.0 / num_seeds;
-                cur_present[idx] = true;
+                initial_in_graph.push(idx);
                 if index.in_adj[idx] {
                     seeds_in_adj.push(idx);
                 }
@@ -263,6 +259,74 @@ pub fn prepared_personalized_pagerank(
             }
         }
         seeds_in_adj.sort_unstable();
+
+        // Sparse active-frontier branch for positive_only queries on larger graphs:
+        // visits only reachable nodes in ascending index order for deterministic IEEE-754 parity.
+        if positive_only && unknown_seed_count == 0 && node_count > 256 {
+            let init_score = 1.0 / num_seeds;
+            let mut cur_map: HashMap<usize, f64> = HashMap::with_capacity(initial_in_graph.len() * 4 + 16);
+            let mut next_map: HashMap<usize, f64> = HashMap::with_capacity(initial_in_graph.len() * 8 + 32);
+            let mut active: Vec<usize> = Vec::with_capacity(initial_in_graph.len());
+            for idx in initial_in_graph {
+                cur_map.insert(idx, init_score);
+            }
+            for _step_idx in 0..step_count {
+                next_map.clear();
+                for &idx in &seeds_in_adj {
+                    next_map.insert(idx, restart_mass);
+                }
+                active.clear();
+                active.extend(cur_map.keys().copied());
+                active.sort_unstable();
+
+                let mut dangling_mass = 0.0f64;
+                for &i in &active {
+                    let score = cur_map[&i];
+                    if score == 0.0 {
+                        continue;
+                    }
+                    let total = index.row_sum[i];
+                    if !index.in_adj[i] || total <= 0.0 || !total.is_finite() {
+                        dangling_mass += score;
+                        continue;
+                    }
+                    let start = index.edge_offsets[i] as usize;
+                    let end = index.edge_offsets[i + 1] as usize;
+                    for pos in start..end {
+                        let weight = index.edge_weights[pos];
+                        if !weight.is_finite() || weight <= 0.0 {
+                            continue;
+                        }
+                        let j = index.edge_targets[pos] as usize;
+                        *next_map.entry(j).or_insert(0.0) += alpha_val * score * (weight / total);
+                    }
+                }
+                if dangling_mass > 0.0 && !seeds_in_adj.is_empty() {
+                    let share = alpha_val * dangling_mass / (seeds_in_adj.len() as f64);
+                    for &idx in &seeds_in_adj {
+                        *next_map.entry(idx).or_insert(0.0) += share;
+                    }
+                }
+                std::mem::swap(&mut cur_map, &mut next_map);
+            }
+
+            let mut result: Vec<(String, f64)> = cur_map
+                .into_iter()
+                .filter(|&(_, score)| score > 0.0)
+                .map(|(i, score)| (index.nodes[i].clone(), score))
+                .collect();
+            result.sort_by(|a, b| cmp_desc_nan_last(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
+            return result;
+        }
+
+        let mut seed_mask = vec![false; node_count];
+        let mut cur = vec![0.0f64; node_count];
+        let mut cur_present = vec![false; node_count];
+        for idx in initial_in_graph {
+            seed_mask[idx] = true;
+            cur[idx] = 1.0 / num_seeds;
+            cur_present[idx] = true;
+        }
 
         let mut next = vec![0.0f64; node_count];
         let mut next_present = vec![false; node_count];

@@ -413,8 +413,8 @@ struct ParsedDoc {
 
 fn default_ttl_for_type(mt: &str) -> f64 {
     match mt {
-        "preference" => 180.0,
-        "decision" => 365.0,
+        "preference" => 365.0,
+        "decision" => 730.0,
         "task_state" => 45.0,
         "fact" => 365.0,
         _ => 365.0,
@@ -501,6 +501,7 @@ struct MemoryRamData {
     type_names: Vec<String>,
     type_lookup: HashMap<String, u8>,
     type_id: Vec<u8>,
+    docs_by_type: Vec<Vec<u32>>,
 
     domain_names: Vec<String>,
     domain_lookup: HashMap<String, u16>,
@@ -582,6 +583,8 @@ impl MemoryRamData {
             + str_vec_heap_bytes(&self.type_names)
             + map_str_heap_bytes(&self.type_lookup)
             + self.type_id.capacity()
+            + self.docs_by_type.capacity() * std::mem::size_of::<Vec<u32>>()
+            + self.docs_by_type.iter().map(|v| v.capacity() * std::mem::size_of::<u32>()).sum::<usize>()
             + str_vec_heap_bytes(&self.domain_names)
             + map_str_heap_bytes(&self.domain_lookup)
             + self.domain_id.capacity() * std::mem::size_of::<u16>()
@@ -613,10 +616,15 @@ impl MemoryRamData {
     fn rebuild_scope_counts(&mut self) {
         self.domain_counts = vec![0; self.domain_names.len()];
         self.cluster_counts = vec![0; self.cluster_names.len()];
+        self.docs_by_type = vec![Vec::new(); self.type_names.len()];
         self.scope_counts.clear();
         for doc in 0..self.max_doc {
             if self.present[doc] == 0 {
                 continue;
+            }
+            let tid = self.type_id[doc] as usize;
+            if tid < self.docs_by_type.len() {
+                self.docs_by_type[tid].push(doc as u32);
             }
             let did = self.domain_id[doc] as usize;
             let cid = self.cluster_id[doc] as usize;
@@ -810,6 +818,7 @@ impl MemoryRamData {
             type_names,
             type_lookup,
             type_id,
+            docs_by_type: Vec::new(),
             domain_names,
             domain_lookup,
             domain_id,
@@ -1278,6 +1287,7 @@ impl MemoryRamIndexBuilder {
             type_names: std::mem::take(&mut self.type_names),
             type_lookup: std::mem::take(&mut self.type_lookup),
             type_id: std::mem::take(&mut self.type_id),
+            docs_by_type: Vec::new(),
             domain_names: std::mem::take(&mut self.domain_names),
             domain_lookup: std::mem::take(&mut self.domain_lookup),
             domain_id: std::mem::take(&mut self.domain_id),
@@ -1448,12 +1458,13 @@ impl MemoryRamIndex {
     }
 
     /// Resolve lowercased domain aliases and optional cluster into compact scope IDs and doc count.
-    #[pyo3(signature = (domains, cluster=None))]
+    #[pyo3(signature = (domains, cluster=None, tombstone_docs=None))]
     pub fn resolve_scope(
         &self,
         py: Python<'_>,
         domains: Vec<String>,
         cluster: Option<String>,
+        tombstone_docs: Option<Vec<u32>>,
     ) -> (Option<Vec<u16>>, Option<u16>, bool, u32) {
         let data = Arc::clone(&self.inner);
         py.detach(move || {
@@ -1488,7 +1499,7 @@ impl MemoryRamIndex {
                 None
             };
 
-            let count = match (&dom_ids, clu_id) {
+            let mut count: u32 = match (&dom_ids, clu_id) {
                 (None, None) => data.live_doc_count,
                 (Some(ids), None) => ids
                     .iter()
@@ -1503,6 +1514,31 @@ impl MemoryRamIndex {
                     })
                     .sum(),
             };
+            if let Some(mut tombs) = tombstone_docs {
+                if !tombs.is_empty() {
+                    tombs.sort_unstable();
+                    tombs.dedup();
+                    let dmask_vec: Option<Vec<bool>> = dom_ids.as_ref().map(|ids| {
+                        let mut m = vec![false; data.domain_names.len()];
+                        for &id in ids {
+                            if (id as usize) < m.len() {
+                                m[id as usize] = true;
+                            }
+                        }
+                        m
+                    });
+                    let dmask_opt = dmask_vec.as_deref();
+                    for doc in tombs {
+                        let idx = doc as usize;
+                        if idx < data.max_doc
+                            && data.present[idx] != 0
+                            && data.in_scope(idx, dmask_opt, clu_id)
+                        {
+                            count = count.saturating_sub(1);
+                        }
+                    }
+                }
+            }
             (dom_ids, clu_id, false, count)
         })
     }
@@ -1607,7 +1643,10 @@ impl MemoryRamIndex {
         purpose_boost,
         fact_entity_page=None,
         fact_entity_id=None,
-        fact_entity_mode=false
+        fact_entity_mode=false,
+        tombstone_docs=None,
+        delta_df=None,
+        delta_total=0
     ))]
     pub fn search_windows(
         &self,
@@ -1624,11 +1663,15 @@ impl MemoryRamIndex {
         fact_entity_page: Option<String>,
         fact_entity_id: Option<String>,
         fact_entity_mode: bool,
+        tombstone_docs: Option<Vec<u32>>,
+        delta_df: Option<HashMap<String, u32>>,
+        delta_total: u32,
     ) -> PyResult<Py<PyTuple>> {
         let data = Arc::clone(&self.inner);
+        let effective_total = total_docs.saturating_add(delta_total);
         let (df_map, window_results, dyn_docs, dyn_rel, fact_overflow, nonfinite_score) = py.detach(move || {
             let mut df_map: HashMap<String, u32> = HashMap::with_capacity(all_terms.len());
-            if total_docs == 0 || windows.iter().all(|(k, _, _)| *k == 0) {
+            if effective_total == 0 || windows.iter().all(|(k, _, _)| *k == 0) {
                 return (
                     df_map,
                     vec![Vec::<(String, bool)>::new(); windows.len()],
@@ -1638,6 +1681,16 @@ impl MemoryRamIndex {
                     false,
                 );
             }
+            let tomb_set: Option<std::collections::HashSet<u32>> = tombstone_docs.and_then(|v| {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.into_iter().collect())
+                }
+            });
+            let is_tomb = |doc: u32| -> bool {
+                tomb_set.as_ref().is_some_and(|s| s.contains(&doc))
+            };
 
             let dmask_vec: Option<Vec<bool>> = domain_ids.map(|ids| {
                 let mut m = vec![false; data.domain_names.len()];
@@ -1710,6 +1763,7 @@ impl MemoryRamIndex {
                             if mask > 0
                                 && idx < data.max_doc
                                 && data.present[idx] != 0
+                                && !is_tomb(doc)
                                 && data.in_scope(idx, dmask_opt, cluster_id)
                             {
                                 let w = FIELD_WEIGHTS[mask];
@@ -1726,6 +1780,7 @@ impl MemoryRamIndex {
                         if m > 0
                             && idx < data.max_doc
                             && data.present[idx] != 0
+                            && !is_tomb(doc)
                             && data.in_scope(idx, dmask_opt, cluster_id)
                         {
                             let w = FIELD_WEIGHTS[m];
@@ -1750,9 +1805,14 @@ impl MemoryRamIndex {
                     }
                 }
                 term_weights.truncate(folded_idx);
-                df_map.insert(term.clone(), df);
+                let extra_df = delta_df
+                    .as_ref()
+                    .and_then(|m| m.get(term.as_str()).copied())
+                    .unwrap_or(0);
+                let combined_df = df.saturating_add(extra_df);
+                df_map.insert(term.clone(), combined_df);
 
-                let factor = idf_weight(df, total_docs);
+                let factor = idf_weight(combined_df, effective_total);
                 if factor <= 0.0 {
                     continue;
                 }
@@ -1795,7 +1855,7 @@ impl MemoryRamIndex {
                     }
                     if tname.contains(term.as_str()) {
                         let df = df_map.get(term).copied().unwrap_or(0);
-                        tw += idf_weight(df, total_docs);
+                        tw += idf_weight(df, effective_total);
                     }
                 }
                 type_weights[tid] = tw;
@@ -1817,7 +1877,7 @@ impl MemoryRamIndex {
             let mut dyn_rel = HashMap::new();
             for &d in &data.dynamic_docs {
                 let idx = d as usize;
-                if data.present[idx] != 0 && data.in_scope(idx, dmask_opt, cluster_id) {
+                if data.present[idx] != 0 && !is_tomb(d) && data.in_scope(idx, dmask_opt, cluster_id) {
                     dyn_docs.push(d);
                     let r = score_of(d) + type_weights[data.type_id[idx] as usize];
                     if r > 0.0 || all_terms.is_empty() {
@@ -1853,7 +1913,7 @@ impl MemoryRamIndex {
                 })
                 .collect();
 
-            let full_scan_needed = all_terms.is_empty() || any_type_weight;
+            let full_scan_needed = all_terms.is_empty();
             let mut heaps: Vec<BinaryHeap<RankedHeapItem<'_>>> = windows
                 .iter()
                 .map(|(k, _, _)| BinaryHeap::with_capacity((*k).min(1024) + 1))
@@ -1868,7 +1928,7 @@ impl MemoryRamIndex {
             const FACT_UNCONFIRMED_CAP: usize = 2000;
 
             let mut visit_all = |doc: usize| {
-                if (data.flags[doc] & FLAG_NEEDS_PYTHON_EVAL) != 0 {
+                if is_tomb(doc as u32) || (data.flags[doc] & FLAG_NEEDS_PYTHON_EVAL) != 0 {
                     return;
                 }
                 let tid = data.type_id[doc] as usize;
@@ -1931,6 +1991,43 @@ impl MemoryRamIndex {
                         visit_all(doc);
                     }
                 }
+            } else if any_type_weight {
+                // Visit only term-matched docs plus in-scope docs whose memory_type matched a query term,
+                // avoiding an O(max_doc) scan on substring hits like "a", "de", or "preference".
+                let mut type_extra: usize = 0;
+                for (tid, &tw) in type_weights.iter().enumerate() {
+                    if tw > 0.0 {
+                        if let Some(docs) = data.docs_by_type.get(tid) {
+                            type_extra = type_extra.saturating_add(docs.len());
+                        }
+                    }
+                }
+                if touched_docs.len().saturating_add(type_extra) >= data.max_doc {
+                    for doc in 0..data.max_doc {
+                        if data.present[doc] != 0 && data.in_scope(doc, dmask_opt, cluster_id) {
+                            visit_all(doc);
+                        }
+                    }
+                } else {
+                    let mut candidates: Vec<u32> = Vec::with_capacity(touched_docs.len() + type_extra);
+                    candidates.extend_from_slice(&touched_docs);
+                    for (tid, &tw) in type_weights.iter().enumerate() {
+                        if tw > 0.0 {
+                            if let Some(docs) = data.docs_by_type.get(tid) {
+                                for &d in docs {
+                                    if data.in_scope(d as usize, dmask_opt, cluster_id) {
+                                        candidates.push(d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    for d in candidates {
+                        visit_all(d as usize);
+                    }
+                }
             } else {
                 for &d in &touched_docs {
                     visit_all(d as usize);
@@ -1990,7 +2087,7 @@ impl MemoryRamIndex {
             py,
             &[
                 df_map.into_pyobject(py)?.into_any(),
-                total_docs.into_pyobject(py)?.into_any(),
+                effective_total.into_pyobject(py)?.into_any(),
                 window_results.into_pyobject(py)?.into_any(),
                 dyn_docs.into_pyobject(py)?.into_any(),
                 dyn_rel.into_pyobject(py)?.into_any(),

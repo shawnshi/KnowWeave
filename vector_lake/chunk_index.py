@@ -160,14 +160,18 @@ def projection_metadata(path: Path | None = None) -> dict:
 def _schema(conn):
     conn.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
     conn.execute('CREATE TABLE IF NOT EXISTS documents(page_key TEXT PRIMARY KEY,domain TEXT NOT NULL,cluster TEXT NOT NULL,status TEXT NOT NULL,source_hash TEXT NOT NULL)')
-    conn.execute('CREATE TABLE IF NOT EXISTS chunks(chunk_id TEXT PRIMARY KEY,page_key TEXT NOT NULL REFERENCES documents(page_key) ON DELETE CASCADE,start_line INTEGER NOT NULL,end_line INTEGER NOT NULL,heading TEXT NOT NULL,text TEXT NOT NULL)')
+    conn.execute('CREATE TABLE IF NOT EXISTS chunks(chunk_id TEXT PRIMARY KEY,page_key TEXT NOT NULL REFERENCES documents(page_key) ON DELETE CASCADE,start_line INTEGER NOT NULL,end_line INTEGER NOT NULL,heading TEXT NOT NULL,text TEXT NOT NULL,fts_rowid INTEGER)')
+    chunk_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info(chunks)').fetchall()}
+    if 'fts_rowid' not in chunk_cols:
+        conn.execute('ALTER TABLE chunks ADD COLUMN fts_rowid INTEGER')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_chunks_page ON chunks(page_key)')
     conn.execute('CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(chunk_id UNINDEXED,tokens)')
+    conn.execute('DROP TRIGGER IF EXISTS trg_delete_chunk_fts')
     conn.execute('''
-        CREATE TRIGGER IF NOT EXISTS trg_delete_chunk_fts
+        CREATE TRIGGER trg_delete_chunk_fts
         AFTER DELETE ON chunks
         BEGIN
-            DELETE FROM chunk_fts WHERE chunk_id = old.chunk_id;
+            DELETE FROM chunk_fts WHERE (old.fts_rowid IS NOT NULL AND rowid = old.fts_rowid) OR (old.fts_rowid IS NULL AND chunk_id = old.chunk_id);
         END
     ''')
     has_vec = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_vectors'").fetchone()
@@ -218,19 +222,23 @@ def replace_document(path: Path, page_key: str, content: str, domain: str, *, cl
                             DELETE FROM chunk_vectors WHERE chunk_id = old.chunk_id;
                         END
                     ''')
-            old = [row[0] for row in conn.execute('SELECT chunk_id FROM chunks WHERE page_key=?', (page_key,))]
-            for key in old:
-                conn.execute('DELETE FROM chunk_fts WHERE chunk_id=?', (key,))
+            old = conn.execute('SELECT chunk_id, fts_rowid FROM chunks WHERE page_key=?', (page_key,)).fetchall()
+            for row in old:
+                key, fts_rowid = row[0], row[1]
+                if fts_rowid is not None:
+                    conn.execute('DELETE FROM chunk_fts WHERE rowid=? AND chunk_id=?', (fts_rowid, key))
+                else:
+                    conn.execute('DELETE FROM chunk_fts WHERE chunk_id=?', (key,))
                 if projection or normalized is not None:
                     conn.execute('DELETE FROM chunk_vectors WHERE chunk_id=?', (key,))
             conn.execute('DELETE FROM documents WHERE page_key=?', (page_key,))
             conn.execute('INSERT INTO documents VALUES (?,?,?,?,?)',
                          (page_key, domain, cluster.lower(), status.lower(), content_hash(content)))
             for i, chunk in enumerate(chunks):
-                conn.execute('INSERT INTO chunks VALUES (?,?,?,?,?,?)',
-                             tuple(chunk[k] for k in ('chunk_id', 'page_key', 'start_line', 'end_line', 'heading', 'text')))
-                conn.execute('INSERT INTO chunk_fts(chunk_id,tokens) VALUES (?,?)',
-                             (chunk['chunk_id'], _tokens(title[:512] + ' ' + chunk['heading'] + ' ' + chunk['text'])))
+                fts_cur = conn.execute('INSERT INTO chunk_fts(chunk_id,tokens) VALUES (?,?)',
+                                       (chunk['chunk_id'], _tokens(title[:512] + ' ' + chunk['heading'] + ' ' + chunk['text'])))
+                conn.execute('INSERT INTO chunks(chunk_id,page_key,start_line,end_line,heading,text,fts_rowid) VALUES (?,?,?,?,?,?,?)',
+                             (*tuple(chunk[k] for k in ('chunk_id', 'page_key', 'start_line', 'end_line', 'heading', 'text')), fts_cur.lastrowid))
                 if normalized is not None:
                     conn.execute('INSERT INTO chunk_vectors(chunk_id,domain,cluster,status,embedding) VALUES (?,?,?,?,?)',
                                  (chunk['chunk_id'], domain, cluster.lower(), status.lower(), vec.serialize_float32(normalized[i])))

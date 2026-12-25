@@ -114,10 +114,14 @@ def link_target_resolver():
     # (tests, a backup being inspected) can both hold one node, and a memo keyed on the numbers
     # alone would answer one with the other's index.  Same reason ``tool_timeline``'s parity
     # fingerprint carries the path.
-    data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
-    total_changes = int(conn.total_changes)
+    page_rev = get_cache_revision(conn, "page_index_nodes")
     adj_gen = adjacency_generation()
-    fingerprint = (str(get_db_path()), count, highest, data_version, total_changes, adj_gen)
+    if page_rev is not None:
+        fingerprint = (str(get_db_path()), count, highest, "rev", page_rev, adj_gen)
+    else:
+        data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        total_changes = int(conn.total_changes)
+        fingerprint = (str(get_db_path()), count, highest, data_version, total_changes, adj_gen)
     with _LINK_RESOLVER_LOCK:
         if _LINK_RESOLVER_CACHE["fingerprint"] == fingerprint:
             return _LINK_RESOLVER_CACHE["resolver"]
@@ -388,19 +392,42 @@ def refresh_page_index_projection(index_data: dict, node_keys=None, *, _expected
             "WHERE node_key IS NULL OR node_key NOT IN (SELECT value FROM json_each(?))",
             (authoritative_keys,),
         )
+        edges_changed = 0
         if edge_rows is not None:
-            conn.execute("DELETE FROM page_index_edges")
-            if edge_rows:
-                for start_idx in range(0, len(edge_rows), 5000):
+            existing_edges = {
+                int(r[0]): (str(r[1]), str(r[2]), float(r[3]))
+                for r in conn.execute("SELECT sequence, source_key, target_key, weight FROM page_index_edges")
+            }
+            changed_rows = [
+                row for row in edge_rows
+                if existing_edges.get(row[0]) != (row[1], row[2], row[3])
+            ]
+            edges_changed = len(changed_rows)
+            if changed_rows:
+                for start_idx in range(0, len(changed_rows), 5000):
                     conn.executemany(
                         "INSERT OR REPLACE INTO page_index_edges "
                         "(sequence, source_key, target_key, weight) VALUES (?, ?, ?, ?)",
-                        edge_rows[start_idx : start_idx + 5000],
+                        changed_rows[start_idx : start_idx + 5000],
+                    )
+            if existing_edges:
+                new_len = len(edge_rows)
+                stale_seqs = [seq for seq in existing_edges if seq < 0 or seq >= new_len]
+                if stale_seqs:
+                    edges_changed += len(stale_seqs)
+                    conn.execute(
+                        "DELETE FROM page_index_edges WHERE sequence < 0 OR sequence >= ?",
+                        (new_len,),
                     )
         if stamp is not None:
             _write_projection_state(conn, stamp, index_data, for_edge_digest)
     _invalidate_adjacency()
-    return {"nodes_written": written, "partial": partial_keys is not None, "edges_rewritten": edge_changed}
+    return {
+        "nodes_written": written,
+        "partial": partial_keys is not None,
+        "edges_rewritten": edge_changed,
+        "edges_changed": edges_changed,
+    }
 
 
 def _write_projection_state(conn, stamp, index_data, for_edge_digest):

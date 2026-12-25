@@ -32,7 +32,16 @@ def _new_memory_page(memory_type: str, title: str, now_iso: str) -> str:
     )
 
 
-def update_operational_memory(memory_type: str, content: str) -> str:
+_MEMORY_KEY_PREFIX_RE = re.compile(r"\[Key:\s*([^\]]+)\]", re.IGNORECASE)
+
+
+def update_operational_memory(
+    memory_type: str,
+    content: str,
+    *,
+    memory_key: str | None = None,
+    effective_at: str | None = None,
+) -> str:
     memory_type = memory_type.lower().strip()
     if memory_type not in MEMORY_TYPE_MAP:
         return f"Error: Invalid memory_type '{memory_type}'. Must be one of: {list(MEMORY_TYPE_MAP.keys())}"
@@ -111,5 +120,33 @@ def update_operational_memory(memory_type: str, content: str) -> str:
         ok, message = execute_mutation_plan(filename, content=file_content, is_delete=False)
         if not ok:
             return f"Error: Failed to persist {memory_type} to {filename}: {message}"
+
+    resolved_key = (memory_key or "").strip()
+    if not resolved_key:
+        km = _MEMORY_KEY_PREFIX_RE.search(content)
+        if km:
+            resolved_key = km.group(1).strip()
+    if resolved_key and memory_type in {"preference", "decision", "task_state"}:
+        try:
+            import hashlib
+            from vector_lake import bitemporal_memory
+            from vector_lake.db_store import get_connection, init_db, transaction
+
+            init_db()
+            conn = get_connection()
+            eff = effective_at or now_iso
+            synthetic_id = "om_" + hashlib.sha256(
+                f"{memory_type}|{resolved_key}|{clean_content}|{eff}".encode("utf-8")
+            ).hexdigest()[:16]
+            with transaction():
+                bitemporal_memory.record_supersession(
+                    conn,
+                    new_memory_id=synthetic_id,
+                    memory_key=resolved_key,
+                    memory_type=memory_type,
+                    effective_at=eff,
+                )
+        except Exception:
+            pass
 
     return f"Successfully persisted {memory_type} to {filename}; canonical state and outbox intent committed."

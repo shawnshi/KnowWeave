@@ -90,7 +90,15 @@ def registered_tool_names(server=None) -> list[str]:
 
 
 @mcp.tool()
-def search_timeline(entity_name: str = "", action: str = "", limit: int = 10) -> str:
+def search_timeline(
+    entity_name: str = "",
+    action: str = "",
+    limit: int = 10,
+    domain: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    subject_id: str = "",
+) -> str:
     """Search material mentions in timeline events, not a strict organizational chronology.
 
     A match may mention an entity without describing an event of that entity. Source claims
@@ -105,6 +113,10 @@ def search_timeline(entity_name: str = "", action: str = "", limit: int = 10) ->
         action: Filter by the ledger's event tag (e.g., 'Release', 'Observation'), read from
             the claim's structured field or from its ``[date] [Tag]`` prefix. Leave empty for all.
         limit: Number of events to return (default 10).
+        domain: Optional exact domain filter applied identically across indexed and fallback paths.
+        date_from: Optional lower event-date bound (YYYY, YYYY-MM, or YYYY-MM-DD).
+        date_to: Optional upper event-date bound (YYYY, YYYY-MM, or YYYY-MM-DD).
+        subject_id: Optional exact entity_id filter (distinguishes own events from mentions).
     """
     from vector_lake.tool_timeline import search_timeline_events
 
@@ -112,7 +124,11 @@ def search_timeline(entity_name: str = "", action: str = "", limit: int = 10) ->
     return search_timeline_events(
         entity_name=entity_name if entity_name else None,
         action=action if action else None,
-        limit=clamped_limit
+        limit=clamped_limit,
+        domain=domain.strip() if domain else None,
+        date_from=date_from.strip() if date_from else None,
+        date_to=date_to.strip() if date_to else None,
+        subject_id=subject_id.strip() if subject_id else None,
     )
 
 # [CLI-only / Internal]
@@ -205,8 +221,10 @@ def search_vector_lake(
     allow_external_embedding: bool = False,
     profile: str = 'auto',
     use_chunks: bool = False,
+    domains: list[str] | None = None,
+    filter_expr: str = "",
 ) -> str:
-    """Search the Vector Lake index.
+    """Search the Vector Lake index (single domain or federated multi-domain RRF).
     
     Args:
         query: The semantic query string.
@@ -216,7 +234,7 @@ def search_vector_lake(
             configured), 'memory' (operational memory), or 'claim' (facts).
         domain: Exact subject filter, e.g. 'Medical_IT', 'Policy_and_Governance', 'General'.
             General is a literal category, not all domains. 'HIT' and 'Clinical' are not aliases.
-            Keep retrieval within task-authorized domains; use separate queries for multiple domains.
+            Keep retrieval within task-authorized domains.
         cluster: Optional filter by topic cluster.
         include_history: If True, includes historical/decayed nodes or expired memories.
         as_xml: If True, returns structured XML evidence nodes instead of Markdown.
@@ -226,20 +244,28 @@ def search_vector_lake(
         profile: Ranking policy: auto, legacy, balanced, entity, source, author, analysis.
             Auto uses local intent rules; preferences do not establish evidence quality.
         use_chunks: Opt into an already-built scoped chunk sidecar; never builds it.
+        domains: Optional explicit allowlist of up to 8 domains for federated RRF search.
+        filter_expr: Optional safe AST metadata filter expression (page mode), e.g. "type == 'vendor'".
     """
-    if not domain.strip():
-        raise ValueError('Explicit domain is required; General is not all domains')
-    return tools.search_vector_lake(
-        query,
-        top_k,
-        as_xml=as_xml,
-        domain=domain.strip(),
-        cluster=cluster,
-        include_history=include_history,
-        mode=mode,
-        allow_external_embedding=allow_external_embedding,
-        profile=profile, use_chunks=use_chunks,
-    )
+    has_single = bool(domain and domain.strip())
+    has_multi = bool(domains and any(str(d or "").strip() for d in domains))
+    if not has_single and not has_multi:
+        raise ValueError('Explicit domain or non-empty domains list is required; General is not all domains')
+    kwargs: dict[str, Any] = {
+        "as_xml": as_xml,
+        "domain": domain.strip(),
+        "cluster": cluster,
+        "include_history": include_history,
+        "mode": mode,
+        "allow_external_embedding": allow_external_embedding,
+        "profile": profile,
+        "use_chunks": use_chunks,
+    }
+    if domains is not None:
+        kwargs["domains"] = domains
+    if filter_expr and filter_expr.strip():
+        kwargs["filter_expr"] = filter_expr.strip()
+    return tools.search_vector_lake(query, top_k, **kwargs)
 
 def _payload_path_allowed(abs_path) -> bool:
     """Sandbox predicate for agent payload files.
@@ -595,24 +621,34 @@ def visualize_vector_lake(output_dir: str | None = None) -> str:
     return tools.visualize_vector_lake(output_dir, open_browser=False)
 
 @mcp.tool()
-def write_wiki_page(filename: str, payload_file: str) -> str:
+def write_wiki_page(filename: str, payload_file: str = "", content: str = "") -> str:
     """Write or update a single Vector Lake wiki page safely (atomic mutation for manual or ad-hoc page updates).
 
-    Runs schema validation and the mutation coordinator. For bulk synthesis output resulting from
-    query_logic_lake reasoning, write files in scratch/ and use finalize_query_synthesis instead.
+    Runs schema validation and the mutation coordinator. Pass exactly one of ``payload_file``
+    or inline ``content``. Returns a receipt containing ``outbox ids [...]`` for polling via
+    ``get_mutation_status``. For bulk synthesis output resulting from ``query_logic_lake``,
+    write files in ``scratch/`` and use ``finalize_query_synthesis`` instead.
     
     Args:
         filename: The filename (e.g. 'Concept_Example.md').
         payload_file: Absolute path to a temporary file containing the full markdown content including YAML frontmatter.
+        content: Inline full markdown content including YAML frontmatter (mutually exclusive with ``payload_file``).
     """
-    try:
-        content = _read_payload(payload_file)
-    except Exception as e:
-        return str(e)
+    has_file = bool(payload_file and payload_file.strip())
+    has_inline = bool(content and content.strip())
+    if has_file == has_inline:
+        return "Error: pass exactly one of 'payload_file' or inline 'content'."
+    if has_file:
+        try:
+            page_content = _read_payload(payload_file)
+        except Exception as e:
+            return str(e)
+    else:
+        page_content = content
     from vector_lake.wiki_utils import SafeWriteError
     try:
         from vector_lake.mutation_coordinator import execute_mutation_plan
-        ok, message = execute_mutation_plan(filename, content=content, is_delete=False)
+        ok, message = execute_mutation_plan(filename, content=page_content, is_delete=False)
         return f"{message} Index completion pending verification via get_mutation_status." if ok else message
     except SafeWriteError as e:
         return f"[Write Rejected] {str(e)}"
@@ -726,6 +762,133 @@ def batch_replace_links(
         return f"{message} Index completion pending verification via get_mutation_status." if ok else message
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         return f"Error during scoped link replacement: {type(exc).__name__}: {exc}"
+
+WORKBENCH_URI = "ui://knowweave/workbench.html"
+WORKBENCH_META = {
+    "ui": {"resourceUri": WORKBENCH_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "KnowWeave Workbench", "hideFloatingComposer": True},
+            {"type": "global", "title": "KnowWeave"},
+        ]
+    },
+}
+WORKBENCH_APP_ONLY = {"ui": {"visibility": ["app"]}}
+
+
+@mcp.resource(
+    WORKBENCH_URI,
+    name="KnowWeave Workbench",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def workbench_app_html() -> str:
+    """Serve the self-contained SEP-1865 KnowWeave Workbench HTML document."""
+    from pathlib import Path
+
+    html_path = Path(__file__).resolve().parents[1] / "templates" / "workbench_app.html"
+    return html_path.read_text(encoding="utf-8")
+
+
+@mcp.tool(title="KnowWeave Workbench", meta=WORKBENCH_META)
+def open_workbench(domain: str = "", limit: int = 60):
+    """Open the interactive KnowWeave Workbench (Governance Triage, Provenance Split-Pane, Topology & Projections)."""
+    from fastmcp.tools import ToolResult
+    from vector_lake import workbench_backend
+
+    snapshot = workbench_backend.workbench_snapshot(domain=domain, limit=limit)
+    gov = snapshot.get("governance") or {}
+    pending = (gov.get("counts_by_status") or {}).get("pending", 0)
+    node_count = len((snapshot.get("graph") or {}).get("nodes") or [])
+    summary = (
+        f"KnowWeave Workbench ready: {pending} pending governance item(s), "
+        f"{node_count} sampled graph node(s), {len(snapshot.get('projections') or {})} projection(s)."
+    )
+    return ToolResult(content=summary, structured_content=snapshot)
+
+
+@mcp.tool(meta=WORKBENCH_APP_ONLY)
+def workbench_query_data(
+    action: str = "snapshot",
+    item_id: str = "",
+    status: str = "pending",
+    issue_type: str = "",
+    domain: str = "",
+    limit: int = 60,
+    offset: int = 0,
+) -> dict:
+    """App-only data bridge for the KnowWeave Workbench UI."""
+    from vector_lake import workbench_backend
+
+    act = str(action or "snapshot").strip().lower()
+    if act == "governance":
+        return workbench_backend.governance_queue_summary(
+            status=status, issue_type=issue_type, limit=limit, offset=offset
+        )
+    if act == "item":
+        return workbench_backend.inspect_governance_item(item_id)
+    if act == "graph":
+        return workbench_backend._graph_excerpt(domain=domain, limit=limit)
+    return workbench_backend.workbench_snapshot(domain=domain, limit=limit)
+
+
+@mcp.tool(meta=WORKBENCH_APP_ONLY)
+def workbench_apply_action(
+    item_ids: list[str],
+    resolution: str,
+    expected_versions: dict[str, str] | None = None,
+    change_manifest_json: str = "",
+) -> dict:
+    """App-only CAS-protected governance mutation bridge for the KnowWeave Workbench UI."""
+    import json
+    from vector_lake import workbench_backend
+
+    manifest = None
+    if change_manifest_json and change_manifest_json.strip():
+        try:
+            manifest = json.loads(change_manifest_json)
+        except ValueError as exc:
+            return {"ok": False, "code": "INVALID_MANIFEST", "error": f"Invalid change_manifest_json: {exc}"}
+    return workbench_backend.apply_workbench_action(
+        item_ids=item_ids,
+        resolution=resolution,
+        expected_versions=expected_versions,
+        change_manifest=manifest,
+    )
+
+
+@mcp.tool()
+def query_metrics(
+    domain: str = "",
+    domains: list[str] | None = None,
+    metric_key: str = "",
+    entity_key: str = "",
+    period_from: str = "",
+    period_to: str = "",
+    agg: str = "list",
+    group_by: str = "entity",
+    limit: int = 50,
+) -> str:
+    """Query typed claim_metrics with explicit domain scope (supports list/sum/avg/min/max/count/yoy)."""
+    import json
+    from vector_lake import claim_metrics
+
+    try:
+        result = claim_metrics.query_metrics(
+            domain=domain,
+            domains=domains,
+            metric_key=metric_key,
+            entity_key=entity_key,
+            period_from=period_from,
+            period_to=period_to,
+            agg=agg,
+            group_by=group_by,
+            limit=limit,
+        )
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    except ValueError as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2)
+
 
 def main():
     """Own synchronous embedding clients for this CLI server lifetime."""

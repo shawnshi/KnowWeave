@@ -138,6 +138,8 @@ def test_mcp_server_registers_its_tool_surface():
         "runtime_identity", "doctor_vector_lake", "rename_entity", "trace_vector_lake",
         "merge_suggestions_vector_lake", "check_duplicate_entity", "visualize_vector_lake",
         "write_wiki_page", "get_relations", "get_mutation_status",
+        "open_workbench", "workbench_query_data", "workbench_apply_action",
+        "query_metrics",
     }
     assert set(names) == expected
 

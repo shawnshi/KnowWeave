@@ -70,7 +70,7 @@ def _hermetic_env():
 
 def _verify_vlk2_file(snap_path: Path, loader_fn, stamp: bytes) -> None:
     raw = snap_path.read_bytes()
-    assert raw[:4] == b"VLK2", f"expected VLK2 header, got {raw[:4]!r}"
+    assert raw[:4] == b"VLK3", f"expected VLK3 header, got {raw[:4]!r}"
 
     # Bit-flip inside payload must fail checksum
     corrupted = bytearray(raw)
@@ -78,10 +78,11 @@ def _verify_vlk2_file(snap_path: Path, loader_fn, stamp: bytes) -> None:
     snap_path.write_bytes(bytes(corrupted))
     assert loader_fn(str(snap_path), stamp) is None
 
-    # Legacy VLKB magic must be rejected
-    legacy = b"VLKB" + raw[4:]
-    snap_path.write_bytes(legacy)
-    assert loader_fn(str(snap_path), stamp) is None
+    # Legacy VLKB and VLK2 magics must be rejected
+    for bad_magic in (b"VLKB", b"VLK2"):
+        legacy = bad_magic + raw[4:]
+        snap_path.write_bytes(legacy)
+        assert loader_fn(str(snap_path), stamp) is None
 
     # Restored file loads cleanly
     snap_path.write_bytes(raw)
@@ -91,7 +92,7 @@ def _verify_vlk2_file(snap_path: Path, loader_fn, stamp: bytes) -> None:
 def test_vlk2_snapshot_checksum_and_legacy_rejection() -> None:
     core, _ = native_core.load_native_core()
     assert core is not None
-    assert native_core.EXPECTED_CORE_VERSION == "0.2.13"
+    assert native_core.EXPECTED_CORE_VERSION == "0.2.15"
 
     with tempfile.TemporaryDirectory(prefix="kw_vlk2_") as tmp:
         d = Path(tmp)
@@ -151,7 +152,7 @@ def test_tools_lazy_loading_and_mcp_cold_import() -> None:
         check=True,
     )
     data = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert data["tool_count"] == 23, data
+    assert data["tool_count"] == 27, data
     assert data["igraph"] is False
     assert data["leidenalg"] is False
 

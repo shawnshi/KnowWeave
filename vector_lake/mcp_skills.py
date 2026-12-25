@@ -29,9 +29,7 @@ CLI_DEPENDENT_SKILLS = frozenset(
     {
         "vector-lake-delete",
         "vector-lake-gc",
-        "vector-lake-projections",
         "vector-lake-research",
-        "vector-lake-review",
         "vector-lake-sync",
         "vector-lake-watchdog",
     }

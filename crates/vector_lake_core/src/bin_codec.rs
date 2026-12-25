@@ -8,7 +8,7 @@ use std::time::Duration;
 use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
 
-const SNAPSHOT_MAGIC: &[u8; 4] = b"VLK2";
+const SNAPSHOT_MAGIC: &[u8; 4] = b"VLK3";
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -126,6 +126,13 @@ impl BinWriter {
     #[inline]
     pub fn write_bytes(&mut self, v: &[u8]) {
         self.write_u32(v.len() as u32);
+        self.buf.extend_from_slice(v);
+    }
+
+    #[inline]
+    pub fn write_bytes_u64(&mut self, v: &[u8]) {
+        self.buf.reserve(8 + v.len());
+        self.write_u64(v.len() as u64);
         self.buf.extend_from_slice(v);
     }
 
@@ -265,6 +272,12 @@ impl<'a> BinReader<'a> {
     }
 
     #[inline]
+    pub fn read_bytes_u64(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.read_u64()?).ok()?;
+        self.take(len)
+    }
+
+    #[inline]
     pub fn read_str(&mut self) -> Option<String> {
         let bytes = self.read_bytes()?;
         std::str::from_utf8(bytes).ok().map(|s| s.to_string())
@@ -356,7 +369,7 @@ pub fn write_snapshot(path_str: &str, version: u32, stamp: &[u8], payload: &[u8]
 
     let ver_bytes = version.to_le_bytes();
     let stamp_len = (stamp.len() as u32).to_le_bytes();
-    let payload_len = (payload.len() as u32).to_le_bytes();
+    let payload_len = (payload.len() as u64).to_le_bytes();
     let checksum = fast_checksum_64(&[&ver_bytes, &stamp_len, stamp, &payload_len, payload]).to_le_bytes();
 
     {
@@ -370,7 +383,8 @@ pub fn write_snapshot(path_str: &str, version: u32, stamp: &[u8], payload: &[u8]
             .and_then(|_| writer.write_all(&payload_len))
             .and_then(|_| writer.write_all(payload))
             .and_then(|_| writer.write_all(&checksum))
-            .and_then(|_| writer.flush());
+            .and_then(|_| writer.flush())
+            .and_then(|_| writer.get_ref().sync_all());
         if let Err(err) = res {
             let _ = fs::remove_file(&tmp_path);
             return Err(PyOSError::new_err(err.to_string()));
@@ -395,7 +409,7 @@ pub fn write_snapshot(path_str: &str, version: u32, stamp: &[u8], payload: &[u8]
 pub fn read_snapshot(path_str: &str, expected_version: u32, expected_stamp: &[u8]) -> Option<Vec<u8>> {
     let mut file = fs::File::open(path_str).ok()?;
     let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-    if file_len < 4 + 4 + 4 + 4 + 8 {
+    if file_len < 4 + 4 + 4 + 8 + 8 {
         return None;
     }
 
@@ -414,7 +428,7 @@ pub fn read_snapshot(path_str: &str, expected_version: u32, expected_stamp: &[u8
         return None;
     }
     let payload_hdr_pos = 12usize.checked_add(stamp_len)?;
-    if payload_hdr_pos.checked_add(4 + 8)? > file_len {
+    if payload_hdr_pos.checked_add(8 + 8)? > file_len {
         return None;
     }
 
@@ -424,10 +438,10 @@ pub fn read_snapshot(path_str: &str, expected_version: u32, expected_stamp: &[u8
         return None;
     }
 
-    let mut payload_len_bytes = [0u8; 4];
+    let mut payload_len_bytes = [0u8; 8];
     file.read_exact(&mut payload_len_bytes).ok()?;
-    let payload_len = u32::from_le_bytes(payload_len_bytes) as usize;
-    let payload_end = payload_hdr_pos.checked_add(4)?.checked_add(payload_len)?;
+    let payload_len = usize::try_from(u64::from_le_bytes(payload_len_bytes)).ok()?;
+    let payload_end = payload_hdr_pos.checked_add(8)?.checked_add(payload_len)?;
     if payload_end.checked_add(8)? != file_len {
         return None;
     }

@@ -2285,8 +2285,113 @@ def split_retrieval_notes(notes: list[str]) -> tuple[list[str], list[str]]:
     return information, degradations
 
 
+def _resolve_domains(domain: str | None = None, domains: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Normalize explicit single or multi-domain allowlists without global fallback."""
+    candidates: list[str] = []
+    if domain and str(domain).strip():
+        candidates.append(str(domain).strip())
+    if domains is not None:
+        if isinstance(domains, (str, bytes)):
+            raise ValueError("domains must be a list of domain names, not a string")
+        for item in domains:
+            text = str(item or "").strip()
+            if text:
+                candidates.append(text)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        key = canonical_domain(raw).lower()
+        if key not in seen:
+            seen.add(key)
+            resolved.append(raw)
+    if len(resolved) > 8:
+        raise ValueError("At most 8 domains may be queried in one federated call")
+    return resolved
+
+
+def _validate_filter_expr(filter_expr: str | None) -> str | None:
+    if filter_expr is None:
+        return None
+    text = str(filter_expr).strip()
+    if not text:
+        return None
+    if len(text) > 512:
+        raise ValueError("filter_expr exceeds 512-character limit")
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid filter_expr syntax: {exc.msg}") from exc
+    allowed_nodes = (
+        ast.Expression, ast.Compare, ast.BoolOp, ast.UnaryOp, ast.Constant, ast.Name,
+        ast.List, ast.Tuple, ast.Set, ast.Load,
+        ast.Eq, ast.NotEq, ast.Gt, ast.Lt, ast.GtE, ast.LtE, ast.In, ast.NotIn,
+        ast.And, ast.Or, ast.Not,
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed_nodes):
+            raise ValueError(f"Unsupported filter_expr syntax element: {type(node).__name__}")
+    return text
+
+
+def _federated_memory_search(
+    query: str,
+    resolved_domains: list[str],
+    *,
+    top_k: int,
+    as_xml: bool,
+    include_history: bool,
+    memory_types: list[str] | None,
+    cluster: str | None,
+) -> str:
+    rrf_k = float(RRF_K)
+    scores: dict[str, float] = {}
+    items: dict[str, dict] = {}
+    matched_domains: dict[str, list[str]] = {}
+    per_domain_k = min(50, max(top_k, 10))
+    for dom in resolved_domains:
+        rows = governance_store.search_operational_memory(
+            query,
+            top_k=per_domain_k,
+            include_history=include_history,
+            memory_types=memory_types,
+            domain=dom,
+            cluster=cluster,
+            _display_groups=True,
+        )
+        for rank, row in enumerate(rows):
+            mid = str(row.get("memory_id") or "")
+            if not mid:
+                continue
+            scores[mid] = scores.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1.0)
+            if mid not in items:
+                items[mid] = row
+                matched_domains[mid] = [dom]
+            elif dom not in matched_domains[mid]:
+                matched_domains[mid].append(dom)
+    ranked_ids = sorted(scores.keys(), key=lambda mid: (-scores[mid], mid))[:top_k]
+    if not ranked_ids:
+        return "No operational memory matched the query."
+    blocks: list[str] = []
+    used = 0
+    for idx, mid in enumerate(ranked_ids):
+        runtime.checkpoint()
+        mem = dict(items[mid])
+        mem["text"] = str(mem.get("text") or "")[:4000]
+        dom_tag = ", ".join(matched_domains[mid])
+        block = _format_memory_result(mem, as_xml=as_xml, index=idx)
+        if as_xml:
+            block = block.replace(" ", f" Domains='{escape(dom_tag, quote=True)}' ", 1)
+        else:
+            block = block.replace("\n  Source: ", f"\n  Domains: {dom_tag} | Source: ", 1)
+        if used + len(block) > runtime.MAX_CONTEXT_CHARS - 1000:
+            break
+        blocks.append(block)
+        used += len(block)
+    return "".join(blocks) if blocks else "No operational memory matched the query."
+
+
 @runtime.request_entry
-def search_vector_lake(query: str, top_k: int = 5, as_xml: bool = False, domain: str | None = None, cluster: str | None = None, include_history: bool = False, mode: str = "page", filter_expr: str | None = None, allow_external_embedding: bool = False, profile: str = 'auto', use_chunks: bool = False):
+def search_vector_lake(query: str, top_k: int = 5, as_xml: bool = False, domain: str | None = None, cluster: str | None = None, include_history: bool = False, mode: str = "page", filter_expr: str | None = None, allow_external_embedding: bool = False, profile: str = 'auto', use_chunks: bool = False, domains: list[str] | None = None):
     if top_k <= 0:
         raise ValueError('top_k must be positive')
     from vector_lake.retrieval_plan import PROFILES
@@ -2297,22 +2402,82 @@ def search_vector_lake(query: str, top_k: int = 5, as_xml: bool = False, domain:
         raise ValueError('Profiles and chunk retrieval apply to page mode only')
     if normalized_mode not in {"page", "memory", "operational-memory", "operational_memory", "claim", "claims"}:
         raise ValueError('mode must be page, memory or claim')
-    if normalized_mode in {"memory", "operational-memory", "operational_memory"}:
-        return format_operational_memory_results(query, top_k=top_k, as_xml=as_xml, include_history=include_history, domain=domain, cluster=cluster)
-    if normalized_mode in {"claim", "claims"}:
-        return format_operational_memory_results(query, top_k=top_k, as_xml=as_xml, include_history=include_history, memory_types=["fact"], domain=domain, cluster=cluster)
-
+    validated_filter = _validate_filter_expr(filter_expr)
+    resolved_domains = _resolve_domains(domain, domains)
+    if len(resolved_domains) > 1:
+        if normalized_mode in {"memory", "operational-memory", "operational_memory"}:
+            return _federated_memory_search(
+                query, resolved_domains, top_k=top_k, as_xml=as_xml,
+                include_history=include_history, memory_types=None, cluster=cluster,
+            )
+        if normalized_mode in {"claim", "claims"}:
+            return _federated_memory_search(
+                query, resolved_domains, top_k=top_k, as_xml=as_xml,
+                include_history=include_history, memory_types=["fact"], cluster=cluster,
+            )
+        rrf_k = float(RRF_K)
+        rrf_scores: dict[str, float] = {}
+        node_by_key: dict[str, dict] = {}
+        matched_domains: dict[str, list[str]] = {}
+        all_notes: list[str] = []
+        per_domain_k = min(50, max(top_k, 10))
+        errors: list[str] = []
+        for dom in resolved_domains:
+            scored, notes, err = _search_scored_pages(
+                query,
+                top_k=per_domain_k,
+                domain=dom,
+                cluster=cluster,
+                include_history=include_history,
+                filter_expr=validated_filter,
+                allow_external_embedding=allow_external_embedding,
+                profile=profile,
+                use_chunks=use_chunks,
+            )
+            if err:
+                errors.append(f"{dom}: {err}")
+                continue
+            for n in notes:
+                tagged = f"[{dom}] {n}"
+                if tagged not in all_notes:
+                    all_notes.append(tagged)
+            for rank, (_score, node) in enumerate(scored):
+                key = str(node["_key"])
+                rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (rrf_k + rank + 1.0)
+                if key not in node_by_key:
+                    node_by_key[key] = node
+                    matched_domains[key] = [dom]
+                elif dom not in matched_domains[key]:
+                    matched_domains[key].append(dom)
+        if not node_by_key and errors:
+            return "; ".join(errors)
+        final_scored = [
+            (rrf_scores[k], node_by_key[k])
+            for k in sorted(rrf_scores.keys(), key=lambda key: (-rrf_scores[key], key))[:top_k]
+        ]
+        vector_notes = all_notes + [f"Federated RRF over domains: {', '.join(resolved_domains)}"]
+        if errors:
+            vector_notes.extend(errors)
+        error = None
+        federated_domains = matched_domains
+    else:
+        single_domain = resolved_domains[0] if resolved_domains else domain
+        if normalized_mode in {"memory", "operational-memory", "operational_memory"}:
+            return format_operational_memory_results(query, top_k=top_k, as_xml=as_xml, include_history=include_history, domain=single_domain, cluster=cluster)
+        if normalized_mode in {"claim", "claims"}:
+            return format_operational_memory_results(query, top_k=top_k, as_xml=as_xml, include_history=include_history, memory_types=["fact"], domain=single_domain, cluster=cluster)
+        final_scored, vector_notes, error = _search_scored_pages(
+            query,
+            top_k=top_k,
+            domain=single_domain,
+            cluster=cluster,
+            include_history=include_history,
+            filter_expr=validated_filter,
+            allow_external_embedding=allow_external_embedding,
+            profile=profile, use_chunks=use_chunks,
+        )
+        federated_domains = None
     wiki_dir = str(get_wiki_dir())
-    final_scored, vector_notes, error = _search_scored_pages(
-        query,
-        top_k=top_k,
-        domain=domain,
-        cluster=cluster,
-        include_history=include_history,
-        filter_expr=filter_expr,
-        allow_external_embedding=allow_external_embedding,
-        profile=profile, use_chunks=use_chunks,
-    )
     if error:
         return error
 
@@ -2357,12 +2522,22 @@ def search_vector_lake(query: str, top_k: int = 5, as_xml: bool = False, domain:
                 tension_info += f"    -> {str(te.get('target'))[:160]} (Polarity: {te.get('polarity')}, Intensity: {te.get('intensity')}): {str(te.get('context'))[:256]}\n"
                 
         if as_xml:
+            dom_attr = (
+                f" Domain='{escape(', '.join(federated_domains.get(node['_key'], [])), quote=True)}'"
+                if federated_domains is not None
+                else ""
+            )
             block = (f"<Evidence_Node ID='Wiki_{index}' "
                        f"Source='{escape(node['_key'], quote=True)}.md' "
-                       f"Locator='{escape(locator, quote=True)}'>\n"
+                       f"Locator='{escape(locator, quote=True)}'{dom_attr}>\n"
                        f"{escape(tension_info + snippet)}\n</Evidence_Node>\n")
         else:
-            block = f"- **{str(node.get('title', node['_key']))[:512]}** (score: {score:.3f}) [source: {node['_key']}.md:{locator}]\n{tension_info}  {snippet}...\n\n"
+            dom_tag = (
+                f" [domain: {', '.join(federated_domains.get(node['_key'], []))}]"
+                if federated_domains is not None
+                else ""
+            )
+            block = f"- **{str(node.get('title', node['_key']))[:512]}** (score: {score:.3f}){dom_tag} [source: {node['_key']}.md:{locator}]\n{tension_info}  {snippet}...\n\n"
         if len(result) + len(block) > runtime.MAX_CONTEXT_CHARS - 2000:
             if state is not None:
                 state.problem('Response character budget exhausted')
