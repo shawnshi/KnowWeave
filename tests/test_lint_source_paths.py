@@ -158,10 +158,22 @@ def test_an_unfollowable_sources_entry_is_reported(isolated_memory):
     assert "CDSS" in section
 
 
-def test_a_url_in_sources_is_reported_as_unfollowable(isolated_memory):
+def test_a_valid_http_url_in_sources_is_counted_but_not_a_failure(isolated_memory):
     _page_with_sources_entry("Concept_Url-Entry.md", "https://example.invalid/spec")
 
     section = _section(lint_vector_lake(), 17)
 
-    assert "neither a raw/ path nor a page that exists" in section
-    assert "https://example.invalid/spec" in section
+    assert "[PASS]" in section, section
+    assert "[FAIL:" not in section, section
+    assert "1 external http(s) URL(s)" in section, section
+    assert "0 resolve to nothing" in section, section
+
+
+def test_a_malformed_url_in_sources_still_fails(isolated_memory):
+    _page_with_sources_entry("Concept_Empty-Url.md", "https://")
+    _page_with_sources_entry("Concept_Space-Url.md", "http://bad host/spec")
+
+    section = _section(lint_vector_lake(), 17)
+
+    assert "[FAIL: 2]" in section, section
+    assert "neither a raw/ path nor a page that exists" in section, section

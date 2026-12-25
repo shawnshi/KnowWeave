@@ -5,6 +5,7 @@ import re
 from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from pathlib import Path
+from urllib.parse import urlparse
 
 from vector_lake import governance_metrics
 from vector_lake import governance_store
@@ -1063,9 +1064,23 @@ def lint_vector_lake(auto_fix: bool = False):
             token = token.split("|")[0].strip().replace(".md", "")
             return token in page_keys or token.startswith("raw/")
 
-        unverifiable = [
-            (filename, ref) for filename, ref in non_raw_sources if not names_an_existing_page(ref)
-        ]
+        def is_valid_http_url(ref: str) -> bool:
+            if not ref or any(ch.isspace() for ch in ref):
+                return False
+            parsed_url = urlparse(ref)
+            host = parsed_url.hostname or ""
+            return parsed_url.scheme in ("http", "https") and bool(host) and "." in host
+
+        existing_page_refs: list[tuple[str, str]] = []
+        external_url_refs: list[tuple[str, str]] = []
+        unverifiable: list[tuple[str, str]] = []
+        for filename, ref in non_raw_sources:
+            if names_an_existing_page(ref):
+                existing_page_refs.append((filename, ref))
+            elif is_valid_http_url(ref):
+                external_url_refs.append((filename, ref))
+            else:
+                unverifiable.append((filename, ref))
         for filename, ref in unverifiable:
             issues["source_path"].append(
                 f"{filename}: sources entry is neither a raw/ path nor a page that exists, "
@@ -1073,8 +1088,9 @@ def lint_vector_lake(auto_fix: bool = False):
             )
         source_path_summary.append(
             f"    {len(non_raw_sources)} sources entr(ies) are not raw/ paths: "
-            f"{len(non_raw_sources) - len(unverifiable)} name a page that exists (mis-shaped, "
-            f"still followed by a reader), {len(unverifiable)} resolve to nothing"
+            f"{len(existing_page_refs)} name a page that exists (mis-shaped, "
+            f"still followed by a reader), {len(external_url_refs)} external http(s) URL(s) "
+            f"(census only, not locally verifiable), {len(unverifiable)} resolve to nothing"
         )
 
     check_names = {
