@@ -23,8 +23,8 @@ class PurposeContractError(ValueError):
 ALLOWED_SCOPES = {"core", "edge", "other"}
 
 
-def _as_string_list(value: Any, field: str) -> list[str]:
-    if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
+def _as_string_list(value: Any, field: str, *, allow_empty: bool = False) -> list[str]:
+    if not isinstance(value, list) or (not allow_empty and not value) or not all(isinstance(item, str) and item.strip() for item in value):
         raise PurposeContractError(f"purpose contract field '{field}' must be a non-empty list of strings.")
     return [item.strip() for item in value]
 
@@ -87,7 +87,11 @@ def validate_purpose_contract(contract: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(scope, dict):
         raise PurposeContractError("purpose contract requires a scope object.")
     for field in ("core", "edge", "excluded", "marketing_noise"):
-        scope[field] = _as_string_list(scope.get(field), f"scope.{field}")
+        scope[field] = _as_string_list(
+            scope.get(field),
+            f"scope.{field}",
+            allow_empty=(field == "excluded"),
+        )
 
     evidence_tiers = contract.get("evidence_tiers")
     if not isinstance(evidence_tiers, dict) or not evidence_tiers:

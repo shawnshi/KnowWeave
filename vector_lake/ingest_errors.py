@@ -30,6 +30,8 @@ def classify_ingest_failure(reason: str) -> IngestFailureKind:
         "lease_generation does not match",
     )):
         return IngestFailureKind.LEASE_LOST
+    if "expected <absent>, current " in lowered:
+        return IngestFailureKind.PAYLOAD_INVALID
     if any(marker in lowered for marker in (
         "version conflict", "target_hash is stale", "target_projection_hash is stale",
         "source_hash is stale", "source_projection_hash is stale",

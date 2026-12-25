@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -175,6 +176,25 @@ def _execution_capabilities(backend: str, deadline: float) -> CliCapabilities:
                                CODEX_REQUIRED_FEATURES if backend == "codex" else frozenset())
 
 
+_SECRET_REDACTION_RE = re.compile(
+    r"(?i)(?:bearer\s+[a-z0-9._\-+/=]+|ya29\.[a-z0-9._\-]+|AIza[0-9A-Za-z_\-]{16,}|sk-[0-9A-Za-z]{16,}|"
+    r"(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*(?:bearer\s+)?\S+)"
+)
+
+
+def _sanitize_cli_stderr(stderr: str, *, max_chars: int = 240) -> str:
+    """Return a bounded, secret-redacted tail of CLI stderr for failure logs."""
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    tail = " | ".join(lines[-3:])
+    redacted = _SECRET_REDACTION_RE.sub("[REDACTED]", tail)
+    redacted = " ".join(redacted.split())
+    if len(redacted) > max_chars:
+        return "..." + redacted[-(max_chars - 3):]
+    return redacted
+
+
 def _extract_agy_response(stdout: str) -> str:
     result_event = None
     for raw_line in stdout.splitlines():
@@ -227,8 +247,9 @@ def invoke_cli(packet: dict, backend: str, *, use_cache: bool = True) -> dict:
                              encoding="utf-8", timeout=_remaining(deadline), shell=False,
                              cwd=str(directory), env=env)
         if proc.returncode:
-            # Do not persist model output/source text or echo possible authentication secrets.
-            raise RuntimeError(f"{backend} model process exited {proc.returncode}; no result accepted")
+            detail = _sanitize_cli_stderr(proc.stderr)
+            suffix = f" ({detail})" if detail else ""
+            raise RuntimeError(f"{backend} model process exited {proc.returncode}; no result accepted{suffix}")
         if backend == "codex":
             answer_path = directory / "answer.json"
             if not answer_path.is_file():
